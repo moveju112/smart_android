@@ -1,0 +1,19 @@
+{
+  "schema": "rule-architect/hooks@1",
+  "rules": [
+    {
+      "id": "fixed-application-id",
+      "glob": "app/build.gradle.kts",
+      "forbid": "applicationId\\s*=\\s*\"(?!com\\.wemade\\.smartnoti)",
+      "message": "applicationId를 바꾸면 자가 업데이트가 끊긴다 — docs/tasks/RELEASE.md",
+      "evidence": "app/build.gradle.kts:33"
+    },
+    {
+      "id": "no-derived-state-of",
+      "glob": "app/src/main/**/*.kt",
+      "forbid": "derivedStateOf",
+      "message": "파생값은 remember(key)로 계산한다 — docs/CODING_RULES.md",
+      "evidence": "app/src/main/java/com/wemade/smartnoti/EditScreen.kt:544"
+    }
+  ]
+}

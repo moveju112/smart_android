@@ -1,0 +1,33 @@
+{
+  "schema": "rule-architect/manifest@1",
+  "files": {
+    "AGENTS.md": {
+      "sha256": "908a55ca7adada1947764fe1fe0b6cd7b16d03ca55b6375d974aa8a5459b1ff1",
+      "lines": 7
+    },
+    "CLAUDE.md": {
+      "sha256": "047ef73e1812d9b3a82e650d0397e04d40367bf32474baa58db479d4c9cc1020",
+      "lines": 51
+    },
+    "docs/ARCHITECTURE.md": {
+      "sha256": "5458cf8d2afbd38b2135bcd57812340b85810f579e7152a6e2a5bee168acb647",
+      "lines": 54
+    },
+    "docs/CODING_RULES.md": {
+      "sha256": "8d0907caf37175103c4c644f37124fcbc86c8ebece04675208bca34965a5325d",
+      "lines": 65
+    },
+    "docs/PITFALLS.md": {
+      "sha256": "54dfd731e82e759e14a1aa0c4ec73524bc51714c2a033fb0711a35328b71dea8",
+      "lines": 76
+    },
+    "docs/tasks/ADD_ACTION.md": {
+      "sha256": "4f94a1a0b38ca69c033eb194243515e4b6d202e4183ac9418d9ded8eab9d0405",
+      "lines": 49
+    },
+    "docs/tasks/RELEASE.md": {
+      "sha256": "4ddba53079465b45b0ec47d226af7a76430698bbe3a8058625714e11ffd52a9f",
+      "lines": 44
+    }
+  }
+}
