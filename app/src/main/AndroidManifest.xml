@@ -45,6 +45,18 @@
 
         <!-- 알림 리스너 = 매크로 엔진. 시스템이 붙잡고 있어서 별도 상주 서비스가 필요 없다 -->
         <service
+            android:name=".SubwayService"
+            android:exported="true"
+            android:label="지하철 위젯 안내"
+            android:permission="android.permission.BIND_ACCESSIBILITY_SERVICE">
+            <intent-filter>
+                <action android:name="android.accessibilityservice.AccessibilityService" />
+            </intent-filter>
+            <meta-data android:name="android.accessibilityservice"
+                android:resource="@xml/subway_accessibility" />
+        </service>
+
+        <service
             android:name=".MacroService"
             android:exported="false"
             android:label="@string/app_name"

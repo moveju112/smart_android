@@ -180,9 +180,11 @@ private fun AppRoot(resumeTick: Int) {
     var screen by rememberSaveable(stateSaver = ScreenSaver) { mutableStateOf<Screen>(Screen.List) }
 
     // 배경에서 받아둔 새 버전이 있으면 화면에 들어온 지금 이어서 설치할 수 있다
-    LaunchedEffect(Unit) {
+    LaunchedEffect(resumeTick) {
+        MacroService.instance?.refreshArrival()
+        Updater.resumeAfterInstallPermission(context)
         if (Updater.state.value == null && Updater.pendingApk(context) != null) {
-            Updater.state.value = UpdateState.Downloaded("")
+            Updater.state.value = UpdateState.Downloaded(Updater.pendingVersion(context))
         }
     }
 
@@ -1390,6 +1392,13 @@ private fun UpdateDialog(onClose: () -> Unit) {
                     style = MaterialTheme.typography.bodyMedium
                 )
 
+                available?.notes?.let {
+                    Text(it, style = MaterialTheme.typography.bodySmall, maxLines = 8,
+                        overflow = TextOverflow.Ellipsis)
+                }
+                if (available != null && available.apkUrl == null) {
+                    Text("릴리스에 설치 APK가 없습니다.", color = MaterialTheme.colorScheme.error)
+                }
             }
         },
         confirmButton = {
@@ -1411,14 +1420,12 @@ private fun UpdateDialog(onClose: () -> Unit) {
                 // 받기를 누르면 설치까지 이어간다. 두 번 누를 이유가 없다
                 available?.apkUrl != null -> TextButton(onClick = {
                     scope.launch {
-                        Updater.download(context, available.version, available.apkUrl)
-                        if (Updater.state.value is UpdateState.Downloaded) {
-                            Updater.install(context, available.version)
-                        }
+                        Updater.downloadAndInstall(context)
                     }
                 }) { Text("받아서 설치") }
 
-                else -> TextButton(onClick = {
+                else -> TextButton(enabled = state !is UpdateState.Checking &&
+                    state !is UpdateState.Downloading && state !is UpdateState.Installing, onClick = {
                     scope.launch { Updater.check(BuildConfig.VERSION_NAME) }
                 }) { Text("지금 확인") }
             }

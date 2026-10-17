@@ -75,6 +75,8 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.produceState
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
+import kotlinx.coroutines.launch
 import androidx.compose.runtime.saveable.Saver
 import androidx.compose.runtime.saveable.listSaver
 import androidx.compose.runtime.saveable.rememberSaveable
@@ -716,6 +718,7 @@ private fun AddStepButton(onAdd: (Action) -> Unit) {
             Triple("대기", "다음 단계까지 시간을 둡니다", Action.Delay() as Action),
             Triple("알림 삭제", "조건에 맞는 알림을 지웁니다", Action.ClearNotification()),
             Triple("브로드캐스트", "다른 앱에 신호를 보냅니다", Action.Broadcast()),
+            Triple("지하철 위젯 안내", "등록해 둔 네이버 지하철 위젯의 안내를 시작합니다", Action.SubwayWidget()),
             Triple("이럴 때만 계속", "지금 상태가 조건과 다르면 여기서 멈춥니다", Action.StopUnless())
         )
         PickerSheet("어떤 단계를 넣을까요?", onClose = { open = false }) {
@@ -874,6 +877,7 @@ private fun FoldedPiece(
 }
 
 private fun Action.kindLabel(): String = when (this) {
+    is Action.SubwayWidget -> "지하철 위젯 안내"
     is Action.Delay -> "시간 두기"
     is Action.ClearNotification -> "알림 삭제"
     is Action.Broadcast -> "브로드캐스트"
@@ -951,6 +955,9 @@ private fun StateSwitch(onLabel: String, offLabel: String, value: Boolean, onCha
 
 @Composable
 private fun TriggerEditor(trigger: Trigger, onChange: (Trigger) -> Unit) {
+    ChoiceChip("시간대 · 장소 도착", trigger is Trigger.Arrival, Modifier.fillMaxWidth()) {
+        if (trigger !is Trigger.Arrival) onChange(Trigger.Arrival())
+    }
     Row(horizontalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.fillMaxWidth()) {
         ChoiceChip("알림", trigger is Trigger.Notification, Modifier.weight(1f)) {
             if (trigger !is Trigger.Notification) onChange(Trigger.Notification())
@@ -964,6 +971,7 @@ private fun TriggerEditor(trigger: Trigger, onChange: (Trigger) -> Unit) {
     }
 
     when (trigger) {
+        is Trigger.Arrival -> ArrivalEditor(trigger) { onChange(it) }
         is Trigger.Notification -> {
             LiveNotificationPicker { pkg, label, title, text, _ ->
                 // 제목보다 본문이 알림마다 잘 달라진다. 본문이 있으면 그쪽을 조건으로 삼는다
@@ -998,6 +1006,7 @@ private fun TriggerEditor(trigger: Trigger, onChange: (Trigger) -> Unit) {
 @Composable
 private fun ActionEditor(action: Action, onChange: (Action) -> Unit) {
     when (action) {
+        is Action.SubwayWidget -> SubwayWidgetEditor(action) { onChange(it) }
         is Action.Delay -> {
             SecondsField(action.seconds) { onChange(action.copy(seconds = it)) }
         }
@@ -1274,7 +1283,7 @@ private fun ConditionEditor(condition: Condition, onChange: (Condition) -> Unit)
             }
         }
 
-        is Condition.Place -> PlaceEditor(condition, onChange)
+        is Condition.Place -> PlaceEditor(condition, onChange = onChange)
     }
 }
 
@@ -1329,9 +1338,31 @@ private fun PercentField(label: String, value: Int, modifier: Modifier = Modifie
  * 위치는 새로 잡지 않고 다른 앱이 이미 받아 둔 마지막 값을 읽어, 배터리를 쓰지 않는다.
  */
 @Composable
-private fun PlaceEditor(place: Condition.Place, onChange: (Condition.Place) -> Unit) {
+private fun PlaceEditor(place: Condition.Place, arrival: Boolean = false, onChange: (Condition.Place) -> Unit) {
     val context = LocalContextCompat()
     var problem by remember { mutableStateOf<String?>(null) }
+    var coordinates by rememberSaveable { mutableStateOf(false) }
+
+    if (coordinates) TextPrompt(
+        title = "장소 좌표",
+        hint = "위도, 경도 · 예: 37.12345, 127.12345",
+        initial = "${place.latitude}, ${place.longitude}",
+        onDone = { text ->
+            val values = text.split(",").map { it.trim().toDoubleOrNull() }
+            val latitude = values.getOrNull(0)
+            val longitude = values.getOrNull(1)
+            if (values.size == 2 && latitude != null && longitude != null &&
+                latitude.isFinite() && longitude.isFinite() &&
+                latitude in -90.0..90.0 && longitude in -180.0..180.0
+            ) {
+                onChange(place.copy(latitude = latitude, longitude = longitude))
+                problem = null
+                coordinates = false
+            } else problem = "위도, 경도를 올바르게 입력해 주세요"
+        },
+        onClose = { coordinates = false }
+    )
+    TextButton(onClick = { coordinates = true }) { Text("좌표로 장소 지정") }
 
     val askLocation = rememberLauncherForActivityResult(
         ActivityResultContracts.RequestMultiplePermissions()
@@ -1389,8 +1420,10 @@ private fun PlaceEditor(place: Condition.Place, onChange: (Condition.Place) -> U
         modifier = Modifier.fillMaxWidth()
     )
 
-    StateSwitch("이 자리 안일 때만", "이 자리 밖일 때만", place.inside) {
-        onChange(place.copy(inside = it))
+    if (!arrival) {
+        StateSwitch("이 자리 안일 때만", "이 자리 밖일 때만", place.inside) {
+            onChange(place.copy(inside = it))
+        }
     }
 
     // 매크로는 배경에서 돈다. 위치는 "앱 사용 중에만" 허용이면 그때 읽지 못한다
@@ -1403,6 +1436,71 @@ private fun PlaceEditor(place: Condition.Place, onChange: (Condition.Place) -> U
     problem?.let {
         Text(it, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.error)
     }
+}
+
+/** 기존 장소·시간 편집기를 재사용하되 도착은 밖에서 안으로 들어오는 사건으로 고정한다 */
+@Composable
+private fun ArrivalEditor(trigger: Trigger.Arrival, onChange: (Trigger.Arrival) -> Unit) {
+    val context = LocalContext.current
+    var result by rememberSaveable { mutableStateOf<String?>(null) }
+    Row(horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+        listOf("월", "화", "수", "목", "금", "토", "일").forEachIndexed { index, label ->
+            val day = index + 1
+            ChoiceChip(label, day in trigger.days, Modifier.weight(1f)) {
+                onChange(trigger.copy(days = if (day in trigger.days) trigger.days - day else trigger.days + day))
+            }
+        }
+    }
+    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+        ClockField("시작", trigger.fromMinute, Modifier.weight(1f)) { onChange(trigger.copy(fromMinute = it)) }
+        ClockField("종료", trigger.toMinute, Modifier.weight(1f)) { onChange(trigger.copy(toMinute = it)) }
+    }
+    PlaceEditor(trigger.place, arrival = true) { onChange(trigger.copy(place = it.copy(inside = true))) }
+    Text("처음 위치는 기준점입니다. 장소 밖에서 안으로 들어올 때 한 번 실행하며, 절전 중 감지가 늦을 수 있습니다.",
+        style = MaterialTheme.typography.bodySmall)
+    TextButton(onClick = {
+        context.startActivity(Intent(android.provider.Settings.ACTION_APPLICATION_DETAILS_SETTINGS,
+            android.net.Uri.parse("package:${context.packageName}")))
+    }) { Text("위치 권한 설정") }
+    OutlinedButton(onClick = {
+        val service = MacroService.instance
+        service?.refreshArrival()
+        result = service?.describeArrival(trigger) ?: "알림 접근 권한을 켜서 엔진을 시작해 주세요"
+    }) { Text("현재 시간·위치 조건 확인") }
+    result?.let { Text(it, style = MaterialTheme.typography.bodySmall) }
+}
+
+/** 일반 길찾기 대신 기존 지하철 위젯의 방향을 지정하고 실제 클릭을 시험한다 */
+@Composable
+private fun SubwayWidgetEditor(action: Action.SubwayWidget, onChange: (Action.SubwayWidget) -> Unit) {
+    val context = LocalContext.current
+    val scope = rememberCoroutineScope()
+    var running by remember { mutableStateOf(false) }
+    var result by rememberSaveable { mutableStateOf<String?>(null) }
+    Text("네이버 지도에서 지하철 경로 위젯을 기본 홈 페이지에 두세요. 버스·자동차 경로는 등록하지 마세요.",
+        style = MaterialTheme.typography.bodySmall)
+    OutlinedTextField(action.departure, { onChange(action.copy(departure = it)) },
+        label = { Text("위젯 출발역 표시") }, supportingText = { Text("잘린 이름은 보이는 앞부분만 입력 · 예: 광교중") },
+        singleLine = true, modifier = Modifier.fillMaxWidth())
+    OutlinedTextField(action.destination, { onChange(action.copy(destination = it)) },
+        label = { Text("위젯 도착역 표시") }, singleLine = true, modifier = Modifier.fillMaxWidth())
+    TextButton(onClick = {
+        context.startActivity(Intent(android.provider.Settings.ACTION_ACCESSIBILITY_SETTINGS))
+    }) { Text("접근성 권한 설정") }
+    OutlinedButton(enabled = !running && action.departure.isNotBlank() && action.destination.isNotBlank(),
+        onClick = {
+            running = true
+            scope.launch {
+                try {
+                    val service = SubwayService.instance
+                    result = if (service == null) "접근성 설정에서 지하철 위젯 안내를 켜 주세요"
+                    else service.startWidget(action) ?: "클릭 전달 완료 · 네이버 지도에서 지하철 안내 시작을 확인해 주세요"
+                    RunLog.add("지하철 테스트 · $result")
+                    android.widget.Toast.makeText(context, result, android.widget.Toast.LENGTH_LONG).show()
+                } finally { running = false }
+            }
+        }) { Text(if (running) "위젯 찾는 중…" else "지하철 안내 지금 테스트") }
+    result?.let { Text(it, style = MaterialTheme.typography.bodySmall) }
 }
 
 /** 마지막으로 알려진 위치. 권한이 없거나 아직 잡힌 적이 없으면 null */

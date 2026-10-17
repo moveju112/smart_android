@@ -30,7 +30,7 @@ import java.util.concurrent.atomic.AtomicInteger
 
 /**
  * 매크로 엔진. 알림 리스너가 시스템에 상시 물려 있으므로 블루투스·와이파이 감시도 여기에 얹는다.
- * 접근성 서비스는 쓰지 않는다 — 화면 터치·입력 자동화 기능은 이 앱에 없다.
+ * 지하철 위젯 클릭만 별도의 사용자 승인 접근성 서비스에 맡긴다.
  */
 class MacroService : NotificationListenerService() {
 
@@ -39,6 +39,19 @@ class MacroService : NotificationListenerService() {
     private val connectedDevices = mutableSetOf<String>()   // 지금 붙어 있는 블루투스 기기 주소
     private var connectivity: ConnectivityManager? = null
     private var seeded = false   // 붙어 있는 기기를 한 번이라도 물어봤는지
+    private val arrivalMonitor by lazy { ArrivalMonitor(this) { launchMacro(it, force = false) } }
+    private var arrivalJob: Job? = null
+
+    /** 권한 변경과 감시 알람이 같은 위치 구독 갱신 경로를 사용한다 */
+    fun refreshArrival() { arrivalMonitor.refresh() }
+
+    /** 테스트는 조건만 읽고 도착 기록을 소비하지 않는다 */
+    fun describeArrival(trigger: Trigger.Arrival): String = arrivalMonitor.describe(trigger)
+
+    /** 엔진이 며칠째 살아 있어도 기존 감시 알람에서 하루 한 번 업데이트를 확인한다 */
+    fun checkUpdates() {
+        scope.launch { Updater.checkAutomatically(this@MacroService) }
+    }
 
     // 1. 블루투스 연결/해제 브로드캐스트 — 암시적 브로드캐스트 제한 때문에 런타임 등록만 가능
     private val bluetoothReceiver = object : BroadcastReceiver() {
@@ -183,6 +196,10 @@ class MacroService : NotificationListenerService() {
             cm.registerNetworkCallback(request, wifiCallback)
         }
         instance = this
+        arrivalJob?.cancel()
+        arrivalJob = scope.launch(Dispatchers.Main) {
+            MacroStore.macros.collect { arrivalMonitor.refresh() }
+        }
         EngineState.connected.value = true
         Log.i(TAG, "엔진 시작 — 매크로 ${MacroStore.macros.value.size}개")
 
@@ -214,10 +231,13 @@ class MacroService : NotificationListenerService() {
         }
 
         // 하루에 한 번, 새 버전이 올라왔으면 알아서 받아 깔아둔다
-        scope.launch { runCatching { Updater.checkAutomatically(this@MacroService) } }
+        checkUpdates()
     }
 
     override fun onListenerDisconnected() {
+        arrivalJob?.cancel()
+        arrivalMonitor.stop()
+        if (instance === this) instance = null
         EngineState.connected.value = false
         runCatching { unregisterReceiver(bluetoothReceiver) }
         runCatching { connectivity?.unregisterNetworkCallback(wifiCallback) }
@@ -225,6 +245,7 @@ class MacroService : NotificationListenerService() {
     }
 
     override fun onDestroy() {
+        arrivalMonitor.stop()
         if (instance === this) instance = null
         EngineState.connected.value = false
         scope.cancel()
@@ -422,7 +443,9 @@ class MacroService : NotificationListenerService() {
                     MacroHistory.record(this@MacroService, macro.id, outcome)
                     // 실패는 화면 밖에서도 알려야 한다. 앱을 열 이유는 이미 이상함을 느낀 뒤에 생긴다
                     if (outcome == MacroHistory.Outcome.Failed) {
-                        val why = RunLog.lines.value.firstOrNull { it.contains("브로드캐스트 보내지 못함") }
+                        val why = RunLog.lines.value.firstOrNull {
+                            it.contains("브로드캐스트 보내지 못함") || it.contains("지하철 안내 실패")
+                        }
                             ?.substringAfter("·")?.trim()
                         Notify.failed(this@MacroService, macro, why)
                     } else {
@@ -456,6 +479,16 @@ class MacroService : NotificationListenerService() {
     private suspend fun runAction(action: Action, force: Boolean): Done {
         var failed = false
         when (action) {
+            is Action.SubwayWidget -> {
+                val service = SubwayService.instance
+                val problem = if (service == null) "접근성 설정에서 지하철 위젯 안내를 켜 주세요"
+                else service.startWidget(action)
+                if (problem != null) {
+                    RunLog.add("지하철 안내 실패 · $problem")
+                    return Done.Failed
+                }
+                RunLog.add("지하철 위젯 클릭 전달 · ${action.departure} → ${action.destination} · 실제 안내 시작은 네이버 지도에서 확인")
+            }
             // ponytail: 긴 대기는 도즈 모드에서 늘어질 수 있다. 분 단위 정확도가 필요해지면 AlarmManager로 교체
             is Action.Delay -> if (!force) delay(action.seconds * 1000L)
 

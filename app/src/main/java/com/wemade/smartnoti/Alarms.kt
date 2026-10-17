@@ -122,6 +122,8 @@ class AlarmReceiver : BroadcastReceiver() {
     // 2. 블루투스 상태를 다시 본다 — 연결/해제 알림을 놓쳤을 때를 위한 그물이다
     private fun watch(context: Context) {
         MacroService.instance?.recheckBluetooth()
+        MacroService.instance?.refreshArrival()
+        MacroService.instance?.checkUpdates()
         Alarms.scheduleWatch(context)
     }
 }

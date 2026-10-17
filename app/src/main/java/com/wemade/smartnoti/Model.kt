@@ -72,10 +72,26 @@ sealed class Trigger {
     /** 와이파이가 붙거나 떨어질 때 */
     @Serializable
     data class Wifi(val connected: Boolean = true) : Trigger()
+
+    /** 시간대 안에서 장소 경계를 넘어올 때만 실행한다. 요일은 월요일=1이다 */
+    @Serializable
+    data class Arrival(
+        val place: Condition.Place = Condition.Place(),
+        val fromMinute: Int = 420,
+        val toMinute: Int = 600,
+        val days: Set<Int> = setOf(1, 2, 3, 4, 5)
+    ) : Trigger()
 }
 
 @Serializable
 sealed class Action {
+    /** 사용자가 지하철로 저장한 네이버 위젯만 찾아 누른다 */
+    @Serializable
+    data class SubwayWidget(
+        val departure: String = "",
+        val destination: String = ""
+    ) : Action()
+
     /** 지정한 앱의 알림을 지운다. text가 비면 그 앱 알림 전부 */
     @Serializable
     data class ClearNotification(
@@ -362,11 +378,21 @@ fun Trigger.parts(): List<Part> = when (this) {
         Part.Plain(" 블루투스 " + if (connected) "연결" else "해제")
     )
     is Trigger.Wifi -> listOf(Part.Plain("와이파이 " + if (connected) "연결" else "해제"))
+    is Trigger.Arrival -> listOf(
+        Part.Value(place.label.ifBlank { "지정 장소" }),
+        Part.Plain(" 도착 · "),
+        Part.Value("${clockText(fromMinute)}~${clockText(toMinute)}"),
+        Part.Plain(" · " + days.sorted().joinToString(" ") { listOf("월", "화", "수", "목", "금", "토", "일").getOrElse(it - 1) { "?" } })
+    )
 }
 
 fun Trigger.summary(): String = parts().flat()
 
 fun Action.parts(): List<Part> = when (this) {
+    is Action.SubwayWidget -> listOf(
+        Part.Plain("지하철 안내 · "), Part.Value(departure.ifBlank { "출발역" }),
+        Part.Plain(" → "), Part.Value(destination.ifBlank { "도착역" })
+    )
     is Action.ClearNotification -> buildList {
         add(Part.Value(appLabel.ifBlank { packageName.ifBlank { "모든 앱" } }))
         add(Part.Plain(" 알림 삭제"))
@@ -551,6 +577,19 @@ private fun Action.Broadcast.broadcastParts(): List<Part> = buildList {
  * 사람은 경고를 읽고도 저장 버튼을 누른다 — 그게 잘못이 아니라, 막지 않은 쪽이 잘못이다.
  */
 fun Macro.saveProblem(): String? {
+    allTriggers().filterIsInstance<Trigger.Arrival>().forEach {
+        if (it.days.isEmpty() || it.days.any { day -> day !in 1..7 }) return "실행할 요일을 골라 주세요."
+        if (it.fromMinute !in 0..1439 || it.toMinute !in 0..1439) return "시간대를 확인해 주세요."
+        if (!it.place.latitude.isFinite() || it.place.latitude !in -90.0..90.0 ||
+            !it.place.longitude.isFinite() || it.place.longitude !in -180.0..180.0 ||
+            (it.place.latitude == 0.0 && it.place.longitude == 0.0) || it.place.radiusMeters < 20
+        ) return "도착 장소와 반경을 정해 주세요."
+    }
+    actions.filterIsInstance<Action.SubwayWidget>().forEach {
+        if (it.departure.isBlank() || it.destination.isBlank() ||
+            it.departure.trim() == it.destination.trim()
+        ) return "위젯에 표시된 서로 다른 출발역과 도착역을 적어 주세요."
+    }
     val conditions = actions.mapNotNull { (it as? Action.StopUnless)?.condition }
     conditions.forEach { condition ->
         if (condition is Condition.Battery && condition.atLeast > condition.atMost) {
