@@ -13,6 +13,7 @@ import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
@@ -31,14 +32,20 @@ import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.LazyListScope
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.itemsIndexed
-import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.ui.draw.drawBehind
+import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.unit.sp
+import androidx.compose.material.icons.outlined.*
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
 import androidx.compose.material.icons.filled.Add
 import androidx.compose.material.icons.filled.KeyboardArrowDown
-import androidx.compose.material.icons.filled.KeyboardArrowRight
+import androidx.compose.material.icons.automirrored.filled.KeyboardArrowRight
+import androidx.compose.material.icons.automirrored.outlined.Send
+import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.material.icons.filled.Visibility
 import androidx.compose.material.icons.filled.VisibilityOff
 import androidx.compose.material.icons.filled.ArrowDownward
@@ -86,8 +93,6 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.input.nestedscroll.nestedScroll
 import androidx.compose.ui.semantics.Role
 
-import androidx.compose.ui.text.font.FontFamily
-import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.text.input.VisualTransformation
@@ -118,7 +123,7 @@ private val ClearRuleSaver = listSaver<ClearRule, Any>(
  */
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
-fun EditScreen(macro: Macro, onSave: (Macro) -> Unit, onDelete: () -> Unit, onCancel: () -> Unit) {
+fun EditScreen(macro: Macro, resumeTick: Int, onSave: (Macro) -> Unit, onDelete: () -> Unit, onCancel: () -> Unit) {
     var draft by rememberSaveable(stateSaver = MacroSaver) { mutableStateOf(macro) }
     var rule by rememberSaveable(stateSaver = ClearRuleSaver) { mutableStateOf(macro.asClearRule() ?: ClearRule()) }
     var simple by rememberSaveable { mutableStateOf(macro.asClearRule() != null) }
@@ -157,7 +162,7 @@ fun EditScreen(macro: Macro, onSave: (Macro) -> Unit, onDelete: () -> Unit, onCa
     }
 
     var menuOpen by remember { mutableStateOf(false) }
-    var askName by remember { mutableStateOf(false) }
+    var askName by rememberSaveable { mutableStateOf(false) }
     val context = LocalContextCompat()
     // 처음 만드는 매크로인지. 이름은 이때 한 번만 묻고, 그 뒤로는 메뉴에서 고친다
     val isNew = remember { MacroStore.find(macro.id) == null }
@@ -173,9 +178,16 @@ fun EditScreen(macro: Macro, onSave: (Macro) -> Unit, onDelete: () -> Unit, onCa
      * 정작 고치려던 한 줄을 찾는 데 스크롤이 필요했다. 한 번에 하나만 연다.
      */
     var open by rememberSaveable { mutableStateOf<String?>(null) }
+    val usageAllowed = remember(resumeTick) { context.hasUsageAccess() }
+
+    fun validationProblem(): String? = when {
+        isNew && collect().allTriggers().isEmpty() -> "시작 조건을 추가해 주세요."
+        isNew && collect().actions.isEmpty() -> "실행 단계를 추가해 주세요."
+        else -> collect().saveProblem()
+    }
 
     fun save() {
-        val blocked = collect().saveProblem()
+        val blocked = validationProblem()
         if (blocked != null) {
             problem = blocked
             return
@@ -214,7 +226,12 @@ fun EditScreen(macro: Macro, onSave: (Macro) -> Unit, onDelete: () -> Unit, onCa
             hint = "목록에서 이 이름으로 찾습니다",
             initial = draft.name,
             confirmLabel = "저장",
-            onDone = { onSave(collect().copy(name = it.ifBlank { draft.name })); askName = false },
+            onDone = {
+                askName = false
+                draft = draft.copy(name = it.ifBlank { draft.name })
+                val blocked = validationProblem()
+                if (blocked == null) onSave(collect()) else problem = blocked
+            },
             onClose = { askName = false }
         )
     }
@@ -227,6 +244,7 @@ fun EditScreen(macro: Macro, onSave: (Macro) -> Unit, onDelete: () -> Unit, onCa
         topBar = {
             TopAppBar(
                 scrollBehavior = scrollBehavior,
+                colors = TopAppBarDefaults.topAppBarColors(containerColor = MaterialTheme.colorScheme.background),
                 // 비슷한 이름 13개를 오가며 고칠 때, 무엇을 고치는지가 화면에 있어야 한다.
                 // 모드 이름은 아래로 내린다 — 그건 이미 화면 모양으로 알 수 있다
                 title = {
@@ -250,7 +268,7 @@ fun EditScreen(macro: Macro, onSave: (Macro) -> Unit, onDelete: () -> Unit, onCa
                     }
                 },
                 actions = {
-                    TextButton(onClick = { save() }) { Text("저장") }
+                    TextButton(onClick = { save() }) { Text("저장", fontSize = 16.sp, fontWeight = FontWeight.Bold) }
                     // 자주 쓰지 않는 것은 전부 여기로 모은다. 본문에는 설정만 남는다
                     IconButton(onClick = { menuOpen = true }) {
                         Icon(Icons.Default.MoreVert, contentDescription = "더 보기")
@@ -285,8 +303,11 @@ fun EditScreen(macro: Macro, onSave: (Macro) -> Unit, onDelete: () -> Unit, onCa
                                     menuOpen = false
                                     // 저장한 뒤에 놓아야 위젯이 지금 내용을 가리킨다
                                     val saved = collect()
-                                    MacroStore.upsert(context, saved)
-                                    MacroWidget.pin(context, saved)
+                                    val blocked = validationProblem()
+                                    if (blocked != null) problem = blocked else {
+                                        MacroStore.upsert(context, saved)
+                                        MacroWidget.pin(context, saved)
+                                    }
                                 }
                             )
                         }
@@ -308,13 +329,13 @@ fun EditScreen(macro: Macro, onSave: (Macro) -> Unit, onDelete: () -> Unit, onCa
         ) {
             LazyColumn(
                 modifier = Modifier.widthIn(max = 720.dp).fillMaxSize(),
-                contentPadding = PaddingValues(start = 12.dp, end = 12.dp, top = 8.dp, bottom = 24.dp),
+                contentPadding = PaddingValues(horizontal = if (simple) 12.dp else 20.dp, vertical = 8.dp),
                 verticalArrangement = Arrangement.spacedBy(12.dp)
             ) {
                 if (simple) {
                     clearRuleSections(rule) { rule = it }
                 } else {
-                    advancedSections(draft, open, { open = it }) { draft = it }
+                    advancedSections(draft, usageAllowed, open, { open = it }) { draft = it }
                 }
             }
         }
@@ -495,7 +516,7 @@ fun TextPrompt(
     onDone: (String) -> Unit,
     onClose: () -> Unit
 ) {
-    var value by remember { mutableStateOf(initial) }
+    var value by rememberSaveable { mutableStateOf(initial) }
     AlertDialog(
         onDismissRequest = onClose,
         title = { Text(title) },
@@ -589,128 +610,211 @@ private fun fittingUnit(seconds: Int): TimeUnit = when {
 
 private fun LazyListScope.advancedSections(
     draft: Macro,
+    usageAllowed: Boolean,
     open: String?,
     onOpen: (String?) -> Unit,
     onChange: (Macro) -> Unit
 ) {
     val triggers = draft.allTriggers()
-
     item {
-        SectionHeading(
-            1, "언제",
-            if (triggers.size > 1) "이 중 하나라도 생기면 매크로가 돕니다" else "이 일이 생기면 매크로가 돕니다"
-        )
-    }
-
-    // 트리거도 액션과 같은 모양으로 세운다. 같은 조각인데 한쪽은 공용 카드 안, 한쪽은 제 카드였다
-    items(triggers.size, key = { "t$it" }) { index ->
-        val trigger = triggers[index]
-        val key = "t$index"
-        Column {
-            // 「또는」은 두 카드 사이에 놓인다. 하나가 끝나고 다음이 시작한다는 표시다
-            if (index > 0) {
-                Text(
-                    "또는",
-                    style = MaterialTheme.typography.bodySmall,
-                    color = MaterialTheme.colorScheme.primary,
-                    modifier = Modifier.padding(start = 16.dp, bottom = 4.dp)
-                )
+        FlowCard("시작 조건", if (triggers.size > 1) "하나라도 맞으면" else "", first = true) {
+            triggers.forEachIndexed { index, trigger ->
+                if (index > 0) FlowDivider()
+                TriggerRow(trigger, open, index, triggers.size > 1, onOpen) { changed ->
+                    val list = triggers.toMutableList()
+                    if (changed == null) list.removeAt(index) else list[index] = changed
+                    onChange(draft.withTriggers(list))
+                }
             }
-            Card(colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface)) {
-                FoldedPiece(
-                    mark = Step.Trigger,
-                    accent = MaterialTheme.colorScheme.primary,
-                    order = if (triggers.size > 1) "${index + 1}" else null,
-                    summary = trigger.parts(),
+            if (!usageAllowed && triggers.any { it is Trigger.AppActive }) {
+                val context = LocalContext.current
+                FlowDivider()
+                TextButton(onClick = { context.openUsageSettings() }, modifier = Modifier.fillMaxWidth()) {
+                    Text("앱 감지에 필요한 사용정보 접근 허용")
+                }
+            }
+            if (triggers.isNotEmpty()) FlowDivider()
+            TextButton(onClick = { onOpen("add") }, modifier = Modifier.fillMaxWidth().heightIn(min = 54.dp)) {
+                Icon(Icons.Default.Add, null, Modifier.size(18.dp))
+                Spacer(Modifier.width(6.dp))
+                Text("시작 조건 추가", fontSize = 15.sp)
+            }
+            if (open == "add") TriggerSheet({ onOpen(null) }) {
+                onChange(draft.withTriggers(triggers + it))
+                onOpen(if (it is Trigger.AppActive) "app${triggers.size}" else "t${triggers.size}")
+            }
+        }
+    }
+    item {
+        FlowCard("실행 순서", "${draft.actions.size}단계", first = false) {
+            draft.actions.indices.forEach { index ->
+                val key = "a$index"
+                ActionCard(
+                    index = index,
+                    total = draft.actions.size,
+                    action = draft.actions[index],
                     opened = open == key,
                     onToggle = { onOpen(if (open == key) null else key) },
-                    onRemove = if (triggers.size > 1) {
-                        {
-                            onChange(draft.withTriggers(triggers.filterIndexed { i, _ -> i != index }))
-                            onOpen(null)
+                    onEdit = { changed ->
+                        onChange(draft.copy(actions = draft.actions.mapIndexed { i, a -> if (i == index) changed else a }))
+                    },
+                    onRemove = {
+                        onChange(draft.copy(actions = draft.actions.filterIndexed { i, _ -> i != index }))
+                        onOpen(null)
+                    },
+                    onMove = { delta ->
+                        val to = index + delta
+                        if (to in draft.actions.indices) {
+                            val list = draft.actions.toMutableList()
+                            list.add(to, list.removeAt(index))
+                            onChange(draft.copy(actions = list))
+                            // 옮긴 것을 계속 따라간다. 손이 그 조각에 머물러 있으니까
+                            onOpen("a$to")
                         }
-                    } else null,
-                    padded = false
-                ) {
-                    TriggerEditor(trigger) { changed ->
-                        onChange(draft.withTriggers(triggers.mapIndexed { i, t -> if (i == index) changed else t }))
                     }
-                }
+                )
+                FlowDivider()
             }
-        }
-    }
-
-    item {
-        OutlinedButton(
-            onClick = {
-                onChange(draft.withTriggers(triggers + Trigger.Notification()))
-                // 방금 넣은 것은 펼쳐 준다. 넣자마자 채워야 하는 값이라서다
-                onOpen("t${triggers.size}")
-            },
-            modifier = Modifier.fillMaxWidth()
-        ) {
-            Icon(Icons.Default.Add, null, Modifier.size(18.dp))
-            Spacer(Modifier.width(8.dp))
-            Text("트리거 추가")
-        }
-    }
-
-    item { SectionHeading(2, "무엇을", "위에서 아래로 차례대로 실행합니다") }
-
-    items(draft.actions.size, key = { it }) { index ->
-        val key = "a$index"
-        ActionCard(
-            index = index,
-            total = draft.actions.size,
-            action = draft.actions[index],
-            opened = open == key,
-            onToggle = { onOpen(if (open == key) null else key) },
-            onEdit = { changed ->
-                onChange(draft.copy(actions = draft.actions.mapIndexed { i, a -> if (i == index) changed else a }))
-            },
-            onRemove = {
-                onChange(draft.copy(actions = draft.actions.filterIndexed { i, _ -> i != index }))
-                onOpen(null)
-            },
-            onMove = { delta ->
-                val to = index + delta
-                if (to in draft.actions.indices) {
-                    val list = draft.actions.toMutableList()
-                    list.add(to, list.removeAt(index))
-                    onChange(draft.copy(actions = list))
-                    // 옮긴 것을 계속 따라간다. 손이 그 조각에 머물러 있으니까
-                    onOpen("a$to")
-                }
+            AddStepButton {
+                val target = triggers.singleOrNull() as? Trigger.AppActive
+                val action = if (it is Action.ClearNotification && target != null) {
+                    it.copy(packageName = target.packageName, appLabel = target.appLabel)
+                } else it
+                onChange(draft.copy(actions = draft.actions + action))
+                onOpen("a${draft.actions.size}")
             }
-        )
-    }
-
-    item {
-        if (draft.actions.isEmpty()) {
-            Text(
-                "아직 하는 일이 없습니다. 아래에서 단계를 더하세요.",
-                style = MaterialTheme.typography.bodySmall,
-                color = MaterialTheme.colorScheme.onSurfaceVariant,
-                modifier = Modifier.padding(start = 4.dp, bottom = 6.dp)
-            )
-        }
-        AddStepButton {
-            onChange(draft.copy(actions = draft.actions + it))
-            // 방금 넣은 단계는 펼쳐 준다
-            onOpen("a${draft.actions.size}")
         }
     }
 }
 
-/** 단계는 네 가지뿐이라, 버튼 넉 장을 늘어놓는 대신 한 번 눌러 설명과 함께 고르게 한다 */
+@Composable
+private fun FlowCard(title: String, hint: String, first: Boolean, content: @Composable () -> Unit) {
+    val scheme = MaterialTheme.colorScheme
+    Column(Modifier.drawBehind {
+        val center = Offset(12.dp.toPx(), 26.dp.toPx())
+        val end = if (first) size.height + 12.dp.toPx() else 0f
+        drawLine(scheme.primary.copy(alpha = 0.28f), center, Offset(center.x, end), 2.dp.toPx())
+        drawCircle(scheme.primary, 8.dp.toPx(), center)
+        drawCircle(scheme.surface, 6.dp.toPx(), center)
+    }.padding(start = 34.dp)) {
+        Row(Modifier.fillMaxWidth().heightIn(min = 52.dp), verticalAlignment = Alignment.CenterVertically) {
+            Text(title, Modifier.weight(1f), fontSize = 18.sp, fontWeight = FontWeight.Bold)
+            Text(hint, color = scheme.onSurfaceVariant, fontSize = 14.sp)
+        }
+        Column(Modifier.fillMaxWidth().background(scheme.surface, RoundedCornerShape(20.dp))
+            .padding(horizontal = 18.dp, vertical = 4.dp)) { content() }
+    }
+}
+
+@Composable
+private fun FlowDivider() = HorizontalDivider(color = MaterialTheme.colorScheme.surfaceVariant)
+
+@Composable
+private fun FlowRow(
+    icon: ImageVector, title: String, detail: String = "",
+    neutral: Boolean = false, waiting: Boolean = false, expanded: Boolean = false,
+    onClick: () -> Unit
+) {
+    val scheme = MaterialTheme.colorScheme
+    val tint = when {
+        neutral -> scheme.onSurfaceVariant
+        waiting -> scheme.secondary
+        else -> scheme.primary
+    }
+    Row(
+        Modifier.fillMaxWidth().heightIn(min = 82.dp).clickable(role = Role.Button, onClick = onClick)
+            .padding(vertical = 10.dp),
+        horizontalArrangement = Arrangement.spacedBy(14.dp), verticalAlignment = Alignment.CenterVertically
+    ) {
+        Box(Modifier.size(42.dp).background(
+            if (neutral) scheme.surfaceContainerHighest else tint.copy(alpha = 0.12f), RoundedCornerShape(14.dp)
+        ), contentAlignment = Alignment.Center) {
+            Icon(icon, null, Modifier.size(22.dp), tint = tint)
+        }
+        Column(Modifier.weight(1f)) {
+            Text(title, style = MaterialTheme.typography.titleMedium)
+            if (detail.isNotBlank()) Text(detail, fontSize = 13.sp, lineHeight = 19.sp, color = scheme.onSurfaceVariant)
+        }
+        Icon(if (expanded) Icons.Default.KeyboardArrowDown else Icons.AutoMirrored.Filled.KeyboardArrowRight,
+            null, Modifier.size(18.dp), tint = scheme.onSurfaceVariant)
+    }
+}
+
+private fun Trigger.kindLabel(): String = when (this) {
+    is Trigger.AppActive -> "앱 활성화"
+    is Trigger.Notification -> "알림 수신"
+    is Trigger.Wifi -> "와이파이"
+    is Trigger.Bluetooth -> "블루투스"
+    is Trigger.Arrival -> "시간대 · 장소 도착"
+}
+
+@Composable
+private fun TriggerSheet(onClose: () -> Unit, onPick: (Trigger) -> Unit) {
+    val options = listOf(Trigger.AppActive(), Trigger.Notification(), Trigger.Bluetooth(), Trigger.Wifi(), Trigger.Arrival())
+    PickerSheet("시작 조건 선택", onClose) {
+        itemsIndexed(options) { index, trigger ->
+            if (index > 0) FlowDivider()
+            PickerRow(trigger.kindLabel(), null) { onPick(trigger) }
+        }
+    }
+}
+
+@Composable
+private fun TriggerRow(
+    trigger: Trigger, open: String?, index: Int, removable: Boolean,
+    onOpen: (String?) -> Unit, onChange: (Trigger?) -> Unit
+) {
+    val key = "t$index"
+    val expanded = open == key
+    val active = trigger is Trigger.AppActive
+    FlowRow(
+        Icons.Outlined.DashboardCustomize, trigger.kindLabel(),
+        if (active) "앱이 화면에 나타날 때" else trigger.summary(),
+        neutral = true, expanded = expanded
+    ) { onOpen(if (expanded) null else key) }
+    if (expanded) {
+        Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+            TextButton(onClick = { onOpen("type$index") }) { Text("시작 조건 변경") }
+            TriggerEditor(trigger) { onChange(it) }
+            if (removable) TextButton(onClick = { onChange(null); onOpen(null) }) { Text("이 조건 빼기") }
+        }
+    }
+    if (open == "type$index") TriggerSheet({ onOpen(key) }) { picked ->
+        if (picked::class != trigger::class) onChange(picked)
+        onOpen(if (picked is Trigger.AppActive) "app$index" else key)
+    }
+    if (trigger is Trigger.AppActive) {
+        FlowDivider()
+        val context = LocalContext.current
+        val icon by produceState(Icons.Outlined.Apps, trigger.packageName) {
+            value = withContext(Dispatchers.IO) {
+                val mail = Intent(Intent.ACTION_MAIN).addCategory(Intent.CATEGORY_APP_EMAIL)
+                    .setPackage(trigger.packageName)
+                if (trigger.packageName.isNotBlank() && mail.resolveActivity(context.packageManager) != null)
+                    Icons.Outlined.Email else Icons.Outlined.Apps
+            }
+        }
+        FlowRow(icon, trigger.appLabel.ifBlank { trigger.packageName.ifBlank { "앱 선택" } }, "대상 앱") {
+            onOpen("app$index")
+        }
+        if (open == "app$index") AppChooserDialog(
+            allowAll = false,
+            onPick = { pkg, label ->
+                onChange(trigger.copy(packageName = pkg, appLabel = label))
+                onOpen(null)
+            }
+        ) { onOpen(null) }
+    }
+}
+
 @Composable
 private fun AddStepButton(onAdd: (Action) -> Unit) {
     var open by remember { mutableStateOf(false) }
 
-    OutlinedButton(onClick = { open = true }, modifier = Modifier.fillMaxWidth()) {
+    TextButton(onClick = { open = true }, modifier = Modifier.fillMaxWidth().heightIn(min = 54.dp)) {
         Icon(Icons.Default.Add, contentDescription = null, modifier = Modifier.size(18.dp))
         Spacer(Modifier.width(8.dp))
-        Text("단계 추가")
+        Text("단계 추가", fontSize = 15.sp)
     }
 
     if (open) {
@@ -754,123 +858,35 @@ private fun ActionCard(
     onRemove: () -> Unit,
     onMove: (Int) -> Unit
 ) {
-    val scheme = MaterialTheme.colorScheme
-    val accent = when (action.step()) {
-        Step.Wait -> scheme.secondary
-        Step.Gate -> scheme.primary
-        else -> scheme.onSurfaceVariant
+    val icon = when (action) {
+        is Action.Delay -> Icons.Outlined.Schedule
+        is Action.ClearNotification -> Icons.Outlined.Delete
+        is Action.SubwayWidget -> Icons.Outlined.Train
+        is Action.Broadcast -> Icons.AutoMirrored.Outlined.Send
+        is Action.StopUnless, is Action.StopIfBluetooth -> Icons.Outlined.FilterAlt
     }
-
-    Card(colors = CardDefaults.cardColors(containerColor = scheme.surface)) {
-        FoldedPiece(
-            mark = action.step(),
-            accent = accent,
-            order = "${index + 1}",
-            summary = action.parts(),
-            opened = opened,
-            onToggle = onToggle,
-            onRemove = onRemove,
-            onMove = onMove.takeIf { total > 1 },
-            canMoveUp = index > 0,
-            canMoveDown = index < total - 1,
-            padded = false
-        ) {
+    val detail = when {
+        action is Action.Delay -> ""
+        action is Action.ClearNotification && action.text.isBlank() ->
+            action.appLabel.ifBlank { action.packageName.ifBlank { "모든 앱" } } + "의 모든 알림"
+        else -> action.summary()
+    }
+    FlowRow(icon, if (action is Action.Delay) action.summary() else action.kindLabel(),
+        detail, waiting = action is Action.Delay, expanded = opened, onClick = onToggle)
+    if (opened) {
+        Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
             ActionEditor(action, onEdit)
-        }
-    }
-}
-
-/**
- * 접었다 펴는 조각 하나.
- *
- * 편집 화면이 열리면 모든 조각이 펼쳐져 있었다. 단계가 여섯이면 폼 덩어리가 되고,
- * 고치려던 한 줄을 찾는 데 스크롤이 필요했다.
- *
- * 접힌 줄에는 목록 카드가 쓰는 그 요약을 그대로 쓴다 — 「30분 대기」,
- * 「WireGuard 터널 켜기 · home-server」. 새 언어를 만들지 않고 앱이 이미 아는 말을 쓴다.
- * 그래서 다 접힌 편집 화면은 목록 카드와 똑같이 읽힌다.
- *
- * 옮기고 빼는 버튼은 펼친 것에만 둔다. 접힌 줄에 조작점이 넷이면 다시 복잡해진다.
- */
-@Composable
-private fun FoldedPiece(
-    mark: Step,
-    accent: Color,
-    order: String?,
-    summary: List<Part>,
-    opened: Boolean,
-    onToggle: () -> Unit,
-    onRemove: (() -> Unit)? = null,
-    onMove: ((Int) -> Unit)? = null,
-    canMoveUp: Boolean = false,
-    canMoveDown: Boolean = false,
-    padded: Boolean = true,
-    content: @Composable () -> Unit
-) {
-    val scheme = MaterialTheme.colorScheme
-    Column(Modifier.padding(if (padded) 0.dp else 4.dp)) {
-        Row(
-            Modifier.fillMaxWidth()
-                .heightIn(min = 56.dp)
-                .clickable(
-                    role = Role.Button,
-                    onClickLabel = if (opened) "접기" else "펼쳐서 고치기",
-                    onClick = onToggle
-                )
-                .padding(start = if (padded) 0.dp else 12.dp, end = 8.dp, top = 8.dp, bottom = 8.dp),
-            verticalAlignment = Alignment.CenterVertically
-        ) {
-            StepMark(mark, accent)
-            Spacer(Modifier.width(12.dp))
-            if (order != null) {
-                Text(order, style = MonoSmall, color = scheme.onSurfaceVariant)
-                Spacer(Modifier.width(8.dp))
-            }
-            // 접혀 있을 때 이 줄이 내용의 전부다. 종류가 아니라 무엇을 하는지 적는다
-            // 접혀 있을 때 이 줄이 내용의 전부다. 사람이 정한 값만 진하게 남는다
-            Text(
-                summary.styled(),
-                style = MaterialTheme.typography.bodyMedium,
-                maxLines = if (opened) 2 else 1,
-                overflow = TextOverflow.Ellipsis,
-                modifier = Modifier.weight(1f)
-            )
-            Icon(
-                if (opened) Icons.Default.KeyboardArrowDown else Icons.Default.KeyboardArrowRight,
-                contentDescription = null,
-                modifier = Modifier.size(20.dp),
-                tint = scheme.outline
-            )
-        }
-
-        if (opened) {
-            Column(
-                Modifier.padding(start = if (padded) 0.dp else 12.dp, end = 8.dp, bottom = 8.dp),
-                verticalArrangement = Arrangement.spacedBy(8.dp)
-            ) {
-                content()
-
-                // 옮기고 빼는 일은 펼친 뒤에 한다
-                if (onMove != null || onRemove != null) {
-                    Row(verticalAlignment = Alignment.CenterVertically) {
-                        onMove?.let { move ->
-                            IconButton(onClick = { move(-1) }, enabled = canMoveUp) {
-                                Icon(Icons.Default.ArrowUpward, "위로", Modifier.size(18.dp))
-                            }
-                            IconButton(onClick = { move(1) }, enabled = canMoveDown) {
-                                Icon(Icons.Default.ArrowDownward, "아래로", Modifier.size(18.dp))
-                            }
-                        }
-                        Spacer(Modifier.weight(1f))
-                        onRemove?.let { remove ->
-                            TextButton(onClick = remove) {
-                                Icon(Icons.Default.Close, null, Modifier.size(16.dp))
-                                Spacer(Modifier.width(4.dp))
-                                Text("이 단계 빼기")
-                            }
-                        }
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                if (total > 1) {
+                    IconButton(onClick = { onMove(-1) }, enabled = index > 0) {
+                        Icon(Icons.Default.ArrowUpward, "위로", Modifier.size(18.dp))
+                    }
+                    IconButton(onClick = { onMove(1) }, enabled = index < total - 1) {
+                        Icon(Icons.Default.ArrowDownward, "아래로", Modifier.size(18.dp))
                     }
                 }
+                Spacer(Modifier.weight(1f))
+                TextButton(onClick = onRemove) { Text("이 단계 빼기") }
             }
         }
     }
@@ -886,48 +902,6 @@ private fun Action.kindLabel(): String = when (this) {
 }
 
 // ─────────────────────────── 공통 뼈대 ───────────────────────────
-
-@Composable
-private fun SectionHeading(number: Int, title: String, hint: String? = null) {
-    Column {
-        // 앞 칸과 눈으로 끊어 준다. 첫 칸 위에는 끊을 것이 없다
-        if (number > 1) {
-            HorizontalDivider(
-                color = MaterialTheme.colorScheme.outline,
-                modifier = Modifier.padding(bottom = 16.dp)
-            )
-        }
-        Row(verticalAlignment = Alignment.CenterVertically) {
-            NumberBadge(number)
-            Spacer(Modifier.width(12.dp))
-            Column {
-                Text(title, style = MaterialTheme.typography.titleMedium)
-                if (hint != null) {
-                    Text(
-                        hint,
-                        style = MaterialTheme.typography.bodySmall,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant
-                    )
-                }
-            }
-        }
-    }
-}
-
-@Composable
-private fun NumberBadge(number: Int) {
-    val scheme = MaterialTheme.colorScheme
-    Box(
-        Modifier.size(22.dp).background(scheme.primary, CircleShape),
-        contentAlignment = Alignment.Center
-    ) {
-        Text(
-            number.toString(),
-            style = MonoSmall.copy(fontFamily = FontFamily.Monospace),
-            color = scheme.onPrimary
-        )
-    }
-}
 
 @Composable
 private fun SwitchRow(title: String, hint: String?, checked: Boolean, onChange: (Boolean) -> Unit) {
@@ -955,22 +929,8 @@ private fun StateSwitch(onLabel: String, offLabel: String, value: Boolean, onCha
 
 @Composable
 private fun TriggerEditor(trigger: Trigger, onChange: (Trigger) -> Unit) {
-    ChoiceChip("시간대 · 장소 도착", trigger is Trigger.Arrival, Modifier.fillMaxWidth()) {
-        if (trigger !is Trigger.Arrival) onChange(Trigger.Arrival())
-    }
-    Row(horizontalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.fillMaxWidth()) {
-        ChoiceChip("알림", trigger is Trigger.Notification, Modifier.weight(1f)) {
-            if (trigger !is Trigger.Notification) onChange(Trigger.Notification())
-        }
-        ChoiceChip("블루투스", trigger is Trigger.Bluetooth, Modifier.weight(1f)) {
-            if (trigger !is Trigger.Bluetooth) onChange(Trigger.Bluetooth())
-        }
-        ChoiceChip("와이파이", trigger is Trigger.Wifi, Modifier.weight(1f)) {
-            if (trigger !is Trigger.Wifi) onChange(Trigger.Wifi())
-        }
-    }
-
     when (trigger) {
+        is Trigger.AppActive -> Unit
         is Trigger.Arrival -> ArrivalEditor(trigger) { onChange(it) }
         is Trigger.Notification -> {
             LiveNotificationPicker { pkg, label, title, text, _ ->
@@ -1443,11 +1403,21 @@ private fun PlaceEditor(place: Condition.Place, arrival: Boolean = false, onChan
 private fun ArrivalEditor(trigger: Trigger.Arrival, onChange: (Trigger.Arrival) -> Unit) {
     val context = LocalContext.current
     var result by rememberSaveable { mutableStateOf<String?>(null) }
-    Row(horizontalArrangement = Arrangement.spacedBy(4.dp)) {
-        listOf("월", "화", "수", "목", "금", "토", "일").forEachIndexed { index, label ->
-            val day = index + 1
-            ChoiceChip(label, day in trigger.days, Modifier.weight(1f)) {
-                onChange(trigger.copy(days = if (day in trigger.days) trigger.days - day else trigger.days + day))
+    // 좁은 카드에서 일곱 칸을 한 줄에 나누면 칩 여백에 요일 글자가 가려진다.
+    BoxWithConstraints(Modifier.fillMaxWidth()) {
+        val columns = if (maxWidth >= 388.dp) 7 else 4
+        Column {
+            listOf("월", "화", "수", "목", "금", "토", "일").chunked(columns).forEachIndexed { row, labels ->
+                Row(horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+                    labels.forEachIndexed { index, label ->
+                        val day = row * columns + index + 1
+                        ChoiceChip(label, day in trigger.days, Modifier.weight(1f)) {
+                            val days = if (day in trigger.days) trigger.days - day else trigger.days + day
+                            onChange(trigger.copy(days = days))
+                        }
+                    }
+                    repeat(columns - labels.size) { Spacer(Modifier.weight(1f)) }
+                }
             }
         }
     }
@@ -1615,7 +1585,7 @@ private fun PickerSheet(
     footer: (@Composable () -> Unit)? = null,
     items: LazyListScope.() -> Unit
 ) {
-    val state = rememberModalBottomSheetState(skipPartiallyExpanded = wide)
+    val state = rememberModalBottomSheetState(skipPartiallyExpanded = true)
     ModalBottomSheet(onDismissRequest = onClose, sheetState = state) {
         Column(
             Modifier
@@ -1714,7 +1684,7 @@ private fun AppPicker(packageName: String, appLabel: String, onPick: (String, St
 
 /** 설치된 앱에서 하나 고르는 창. 버튼이 열든 문장 속 조각이 열든 같은 창이다 */
 @Composable
-private fun AppChooserDialog(onPick: (String, String) -> Unit, onClose: () -> Unit) {
+private fun AppChooserDialog(allowAll: Boolean = true, onPick: (String, String) -> Unit, onClose: () -> Unit) {
     val context = LocalContextCompat()
     val apps by produceState(emptyList<AppEntry>(), context) {
         value = withContext(Dispatchers.IO) { installedApps(context) }
@@ -1741,7 +1711,9 @@ private fun AppChooserDialog(onPick: (String, String) -> Unit, onClose: () -> Un
                 modifier = Modifier.fillMaxWidth().padding(bottom = 8.dp)
             )
         },
-        footer = { SheetAction("모든 앱으로") { onPick("", "") } }
+        footer = if (!allowAll) null else {
+            { SheetAction("모든 앱으로") { onPick("", "") } }
+        }
     ) {
         if (apps.isEmpty()) {
             item {

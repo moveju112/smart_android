@@ -25,6 +25,9 @@ import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.flow.collectLatest
+import kotlinx.coroutines.flow.distinctUntilChanged
+import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.suspendCancellableCoroutine
 import java.util.concurrent.atomic.AtomicInteger
 
@@ -41,6 +44,7 @@ class MacroService : NotificationListenerService() {
     private var seeded = false   // 붙어 있는 기기를 한 번이라도 물어봤는지
     private val arrivalMonitor by lazy { ArrivalMonitor(this) { launchMacro(it, force = false) } }
     private var arrivalJob: Job? = null
+    private var appJob: Job? = null
 
     /** 권한 변경과 감시 알람이 같은 위치 구독 갱신 경로를 사용한다 */
     fun refreshArrival() { arrivalMonitor.refresh() }
@@ -200,6 +204,14 @@ class MacroService : NotificationListenerService() {
         arrivalJob = scope.launch(Dispatchers.Main) {
             MacroStore.macros.collect { arrivalMonitor.refresh() }
         }
+        appJob?.cancel()
+        appJob = scope.launch {
+            MacroStore.macros.map { it.activeAppTargets() }.distinctUntilChanged().collectLatest { targets ->
+                if (targets.isNotEmpty()) watchAppChanges { pkg ->
+                    if (pkg in targets) fire { it is Trigger.AppActive && it.packageName == pkg }
+                }
+            }
+        }
         EngineState.connected.value = true
         Log.i(TAG, "엔진 시작 — 매크로 ${MacroStore.macros.value.size}개")
 
@@ -235,6 +247,7 @@ class MacroService : NotificationListenerService() {
     }
 
     override fun onListenerDisconnected() {
+        appJob?.cancel()
         arrivalJob?.cancel()
         arrivalMonitor.stop()
         if (instance === this) instance = null
@@ -395,6 +408,7 @@ class MacroService : NotificationListenerService() {
         seeded = true
     }
 
+    @Synchronized
     private fun launchMacro(macro: Macro, force: Boolean, fromIndex: Int = 0): Job? {
         if (running[macro.id]?.isActive == true) return null
         val job = scope.launch {

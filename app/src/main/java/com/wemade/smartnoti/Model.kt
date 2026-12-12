@@ -61,6 +61,12 @@ sealed class Trigger {
         val text: String = ""
     ) : Trigger()
 
+    @Serializable
+    data class AppActive(
+        val packageName: String = "",
+        val appLabel: String = ""
+    ) : Trigger()
+
     /** 블루투스 기기가 붙거나 떨어질 때 */
     @Serializable
     data class Bluetooth(
@@ -365,6 +371,10 @@ fun matchesText(needle: String, vararg haystack: String?): Boolean =
 
 /** 매크로 목록 화면에 뿌릴 한 줄 요약 */
 fun Trigger.parts(): List<Part> = when (this) {
+    is Trigger.AppActive -> listOf(
+        Part.Value(appLabel.ifBlank { packageName.ifBlank { "대상 앱 선택" } }),
+        Part.Plain(" 활성화")
+    )
     is Trigger.Notification -> buildList {
         add(Part.Value(appLabel.ifBlank { packageName.ifBlank { "모든 앱" } }))
         add(Part.Plain(" 알림"))
@@ -577,6 +587,9 @@ private fun Action.Broadcast.broadcastParts(): List<Part> = buildList {
  * 사람은 경고를 읽고도 저장 버튼을 누른다 — 그게 잘못이 아니라, 막지 않은 쪽이 잘못이다.
  */
 fun Macro.saveProblem(): String? {
+    if (allTriggers().any { it is Trigger.AppActive && it.packageName.isBlank() }) {
+        return "활성화를 감지할 앱을 선택해 주세요."
+    }
     allTriggers().filterIsInstance<Trigger.Arrival>().forEach {
         if (it.days.isEmpty() || it.days.any { day -> day !in 1..7 }) return "실행할 요일을 골라 주세요."
         if (it.fromMinute !in 0..1439 || it.toMinute !in 0..1439) return "시간대를 확인해 주세요."

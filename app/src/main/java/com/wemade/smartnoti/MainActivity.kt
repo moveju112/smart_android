@@ -239,6 +239,7 @@ private fun AppRoot(resumeTick: Int) {
         is Screen.Edit -> {
             EditScreen(
                 macro = current.macro,
+                resumeTick = resumeTick,
                 onSave = { MacroStore.upsert(context, it); screen = Screen.List },
                 onDelete = {
                     MacroStore.delete(context, current.macro.id)
@@ -510,6 +511,12 @@ private fun MacroListScreen(
                     lastRunAt = history.values.maxByOrNull { it.at }?.at,
                     onOpenLog = onOpenLog
                 )
+            }
+            if (macros.activeAppTargets().isNotEmpty() && !remember(resumeTick) { context.hasUsageAccess() }) {
+                TopWarning(
+                    title = "사용정보 접근이 꺼져 있습니다",
+                    body = "앱 활성화를 감지하려면 스마트 안드로이드의 사용정보 접근을 허용하세요."
+                ) { context.openUsageSettings() }
             }
             if (listenerEnabled && needsBluetooth && !hasBluetooth) {
                 // 블루투스 트리거는 이 권한 없이는 아무 말 없이 안 걸린다. 그래서 눈에 걸리게 둔다
@@ -1214,6 +1221,10 @@ private fun NewMacroDialog(onPick: (Macro) -> Unit, onClose: () -> Unit) {
     val id = System.currentTimeMillis()
     val choices = listOf(
         Triple(
+            "직접 짜기", "앱 활성화, 알림 수신 등 시작 조건과 실행 단계를 고릅니다",
+            Macro(id = id, name = "새 매크로")
+        ),
+        Triple(
             "알림 지우기", "성가신 알림을 정해둔 시간 뒤에 자동으로 지웁니다",
             Macro(
                 id = id, name = "알림 지우기",
@@ -1221,10 +1232,6 @@ private fun NewMacroDialog(onPick: (Macro) -> Unit, onClose: () -> Unit) {
                 // 0초면 알림이 뜨자마자 사라져 눈으로 볼 새가 없다
                 actions = listOf(Action.Delay(5), Action.ClearNotification())
             )
-        ),
-        Triple(
-            "직접 짜기", "알림·블루투스·와이파이를 조건으로 단계를 엮습니다",
-            Macro(id = id, name = "새 매크로", triggers = listOf(Trigger.Notification()))
         )
     )
     AlertDialog(
