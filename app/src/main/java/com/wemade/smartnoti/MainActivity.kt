@@ -218,7 +218,7 @@ private fun AppRoot(resumeTick: Int) {
     val askWireGuard = rememberLauncherForActivityResult(ActivityResultContracts.RequestPermission()) {}
     LaunchedEffect(macrosForPermission) {
         val usesWireGuard = macrosForPermission.any { macro ->
-            macro.actions.any { it is Action.Broadcast && it.packageName == WIREGUARD_PACKAGE }
+            (macro.actions + macro.exitActions).any { it is Action.Broadcast && it.packageName == WIREGUARD_PACKAGE }
         }
         if (usesWireGuard &&
             context.checkSelfPermission(WIREGUARD_PERMISSION) != PackageManager.PERMISSION_GRANTED
@@ -245,6 +245,7 @@ private fun AppRoot(resumeTick: Int) {
                     MacroStore.delete(context, current.macro.id)
                     MacroHistory.forget(context, current.macro.id)
                     Alarms.dropWait(context, current.macro.id)
+                    OpenRuns.drop(context, current.macro.id)
                     screen = Screen.List
                 },
                 onCancel = { screen = Screen.List }
@@ -422,6 +423,7 @@ private fun MacroListScreen(
                     MacroStore.delete(context, target.id)
                     MacroHistory.forget(context, target.id)
                     Alarms.dropWait(context, target.id)
+                    OpenRuns.drop(context, target.id)
                     deleting = null
                 }) {
                     Text("지우기", color = MaterialTheme.colorScheme.error)
@@ -580,7 +582,10 @@ private fun MacroListScreen(
                 onToggle = { macro, on ->
                     MacroStore.upsert(context, macro.copy(enabled = on))
                     // 끄는 것은 「지금 막는다」는 뜻이다. 예약해 둔 대기가 살아 있으면 그것도 거둔다
-                    if (!on) Alarms.dropWait(context, macro.id)
+                    if (!on) {
+                        Alarms.dropWait(context, macro.id)
+                        OpenRuns.drop(context, macro.id)
+                    }
                 },
                 onRunNow = { macro ->
                     val service = MacroService.instance

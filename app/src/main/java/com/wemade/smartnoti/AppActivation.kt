@@ -42,7 +42,9 @@ internal fun Context.openUsageSettings() {
 
 // 앱 안에서 다른 화면을 열어도 새 액티비티가 보고된다. 다른 패키지를 거친 뒤에만 다시 실행한다.
 internal class AppTransitions {
-    private var previous: String? = null
+    /** 지금 앞에 있는 앱. 아직 모르면 null */
+    var previous: String? = null
+        private set
 
     fun entered(pkg: String): Boolean {
         if (pkg.isBlank() || pkg == previous) return false
@@ -53,7 +55,7 @@ internal class AppTransitions {
 
 // API 26부터 같은 값인 MOVE_TO_FOREGROUND를 쓴다. 감시 시작 전 기록은 중복 판정에만 쓴다.
 @Suppress("DEPRECATION")
-internal suspend fun Context.watchAppChanges(onEnter: (String) -> Unit) {
+internal suspend fun Context.watchAppChanges(onSettle: (String) -> Unit = {}, onEnter: (String) -> Unit) {
     val usage = getSystemService(UsageStatsManager::class.java) ?: return
     val power = getSystemService(PowerManager::class.java) ?: return
     val transitions = AppTransitions()
@@ -80,6 +82,8 @@ internal suspend fun Context.watchAppChanges(onEnter: (String) -> Unit) {
             val pkg = event.packageName ?: continue
             if (transitions.entered(pkg) && event.timeStamp >= since) onEnter(pkg)
         }
+        // 감시를 막 시작했을 때는 지난 기록으로 지금 앞에 있는 앱만 알아낸다. 그 사이 나간 앱을 풀려면 필요하다
+        if (seed && events != null) transitions.previous?.let(onSettle)
         seed = events == null
         since = until
     }

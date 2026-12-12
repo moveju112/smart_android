@@ -168,7 +168,7 @@ fun MacroRail(
     line: @Composable (index: Int, parts: List<Part>) -> Unit
 ) {
     val triggers = macro.allTriggers()
-    val total = macro.actions.size + triggers.size
+    val total = macro.actions.size + triggers.size + macro.exitActions.size
     androidx.compose.foundation.layout.Column(verticalArrangement = Arrangement.spacedBy(0.dp)) {
         // 트리거가 여럿이면 모두 적는다. 그중 하나만 걸려도 돌기 때문이다
         triggers.forEachIndexed { index, trigger ->
@@ -191,11 +191,25 @@ fun MacroRail(
             RailRow(
                 step = step,
                 isFirst = false,
-                isLast = index == macro.actions.lastIndex,
+                isLast = index == macro.actions.lastIndex && macro.exitActions.isEmpty(),
                 lineColor = lineColor,
                 markerColor = if (step == Step.Wait) waitColor else actColor,
                 running = running
             ) { line(index, action.parts()) }
+        }
+
+        // 풀릴 때 단계는 「풀리면」을 앞에 붙인다. 시작할 때 하는 일과 섞여 보이면 안 된다
+        macro.exitActions.forEachIndexed { index, action ->
+            val step = action.step()
+            val lead = if (index == 0) listOf(Part.Plain("풀리면 ")) else emptyList()
+            RailRow(
+                step = step,
+                isFirst = false,
+                isLast = index == macro.exitActions.lastIndex,
+                lineColor = lineColor,
+                markerColor = if (step == Step.Wait) waitColor else actColor,
+                running = running
+            ) { line(macro.actions.size + index, lead + action.parts()) }
         }
     }
 }

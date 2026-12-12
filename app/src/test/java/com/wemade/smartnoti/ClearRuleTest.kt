@@ -316,7 +316,7 @@ class BroadcastPresetTest {
     @Test
     fun `모르는 브로드캐스트는 액션 이름으로 남는다`() {
         val other = Action.Broadcast(packageName = "com.example.x", action = "GO")
-        assertEquals("브로드캐스트 GO", other.summary())
+        assertEquals("인텐트 GO", other.summary())
     }
 }
 
@@ -374,7 +374,7 @@ class BroadcastSummaryTest {
     @Test
     fun `모르는 것은 액션 이름으로 남는다`() {
         assertEquals(
-            "브로드캐스트 GO",
+            "인텐트 GO",
             Action.Broadcast(packageName = "com.example.x", action = "GO").summary()
         )
     }

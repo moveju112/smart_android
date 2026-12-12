@@ -646,54 +646,94 @@ private fun LazyListScope.advancedSections(
         }
     }
     item {
-        FlowCard("실행 순서", "${draft.actions.size}단계", first = false) {
-            draft.actions.indices.forEach { index ->
-                val key = "a$index"
-                ActionCard(
-                    index = index,
-                    total = draft.actions.size,
-                    action = draft.actions[index],
-                    opened = open == key,
-                    onToggle = { onOpen(if (open == key) null else key) },
-                    onEdit = { changed ->
-                        onChange(draft.copy(actions = draft.actions.mapIndexed { i, a -> if (i == index) changed else a }))
-                    },
-                    onRemove = {
-                        onChange(draft.copy(actions = draft.actions.filterIndexed { i, _ -> i != index }))
-                        onOpen(null)
-                    },
-                    onMove = { delta ->
-                        val to = index + delta
-                        if (to in draft.actions.indices) {
-                            val list = draft.actions.toMutableList()
-                            list.add(to, list.removeAt(index))
-                            onChange(draft.copy(actions = list))
-                            // 옮긴 것을 계속 따라간다. 손이 그 조각에 머물러 있으니까
-                            onOpen("a$to")
-                        }
-                    }
-                )
-                FlowDivider()
+        FlowCard("실행 순서", "${draft.actions.size}단계", first = false, last = !(draft.canRelease() || draft.exitActions.isNotEmpty())) {
+            StepList(draft.actions, "a", open, onOpen, exit = false, appTarget = triggers.singleOrNull() as? Trigger.AppActive) { list ->
+                // 켜는 단계를 처음 넣으면 풀릴 때 되돌리기를 같이 둔다. 앱을 켤 때 켜고 나갈 때 돌려놓는 것이 기본이다
+                val added = list.size > draft.actions.size &&
+                    (list.last() as? Action.Broadcast)?.toggle()?.second == true
+                val exit = if (added && draft.canRelease() && draft.exitActions.isEmpty()) listOf(Action.Restore)
+                else draft.exitActions
+                onChange(draft.copy(actions = list, exitActions = exit))
             }
-            AddStepButton {
-                val target = triggers.singleOrNull() as? Trigger.AppActive
-                val action = if (it is Action.ClearNotification && target != null) {
-                    it.copy(packageName = target.packageName, appLabel = target.appLabel)
-                } else it
-                onChange(draft.copy(actions = draft.actions + action))
-                onOpen("a${draft.actions.size}")
+        }
+    }
+    // 조건을 바꿔 풀릴 수 없게 돼도 적어 둔 단계는 보여야 뺄 수 있다
+    if (draft.canRelease() || draft.exitActions.isNotEmpty()) item {
+        FlowCard("풀릴 때", releaseHint(triggers), first = false) {
+            StepList(draft.exitActions, "x", open, onOpen, exit = true, appTarget = triggers.singleOrNull() as? Trigger.AppActive) {
+                onChange(draft.copy(exitActions = it))
             }
         }
     }
 }
 
+/** 풀릴 때 카드 머리의 한 마디. 조건이 하나면 무엇이 풀리는지 그대로 말한다 */
+private fun releaseHint(triggers: List<Trigger>): String {
+    val releasable = triggers.filter { it.release() != null }
+    return when (val only = releasable.singleOrNull()) {
+        is Trigger.AppActive -> "앱에서 나가면"
+        is Trigger.Bluetooth -> if (only.connected) "연결이 끊기면" else "다시 연결되면"
+        is Trigger.Wifi -> if (only.connected) "연결이 끊기면" else "다시 연결되면"
+        else -> "시작 조건이 풀리면"
+    }
+}
+
+/** 단계 목록 한 벌. 시작할 때와 풀릴 때가 같은 모양을 쓴다 */
 @Composable
-private fun FlowCard(title: String, hint: String, first: Boolean, content: @Composable () -> Unit) {
+private fun StepList(
+    steps: List<Action>,
+    keyPrefix: String,
+    open: String?,
+    onOpen: (String?) -> Unit,
+    exit: Boolean,
+    appTarget: Trigger.AppActive?,
+    onChange: (List<Action>) -> Unit
+) {
+    steps.indices.forEach { index ->
+        val key = keyPrefix + index
+        ActionCard(
+            index = index,
+            total = steps.size,
+            action = steps[index],
+            opened = open == key,
+            onToggle = { onOpen(if (open == key) null else key) },
+            onEdit = { changed -> onChange(steps.mapIndexed { i, a -> if (i == index) changed else a }) },
+            onRemove = {
+                onChange(steps.filterIndexed { i, _ -> i != index })
+                onOpen(null)
+            },
+            onMove = { delta ->
+                val to = index + delta
+                if (to in steps.indices) {
+                    val list = steps.toMutableList()
+                    list.add(to, list.removeAt(index))
+                    onChange(list)
+                    // 옮긴 것을 계속 따라간다. 손이 그 조각에 머물러 있으니까
+                    onOpen(keyPrefix + to)
+                }
+            }
+        )
+        FlowDivider()
+    }
+    AddStepButton(exit = exit, hasRestore = Action.Restore in steps) {
+        val action = if (it is Action.ClearNotification && appTarget != null) {
+            it.copy(packageName = appTarget.packageName, appLabel = appTarget.appLabel)
+        } else it
+        onChange(steps + action)
+        // 고칠 것이 없는 단계는 펼치지 않는다
+        if (action != Action.Restore) onOpen(keyPrefix + steps.size)
+    }
+}
+
+@Composable
+private fun FlowCard(title: String, hint: String, first: Boolean, last: Boolean = !first, content: @Composable () -> Unit) {
     val scheme = MaterialTheme.colorScheme
     Column(Modifier.drawBehind {
         val center = Offset(12.dp.toPx(), 26.dp.toPx())
-        val end = if (first) size.height + 12.dp.toPx() else 0f
-        drawLine(scheme.primary.copy(alpha = 0.28f), center, Offset(center.x, end), 2.dp.toPx())
+        // 가운데 카드는 위아래로 모두 잇는다
+        val top = if (first) center.y else 0f
+        val bottom = if (last) center.y else size.height + 12.dp.toPx()
+        drawLine(scheme.primary.copy(alpha = 0.28f), Offset(center.x, top), Offset(center.x, bottom), 2.dp.toPx())
         drawCircle(scheme.primary, 8.dp.toPx(), center)
         drawCircle(scheme.surface, 6.dp.toPx(), center)
     }.padding(start = 34.dp)) {
@@ -808,7 +848,7 @@ private fun TriggerRow(
 }
 
 @Composable
-private fun AddStepButton(onAdd: (Action) -> Unit) {
+private fun AddStepButton(exit: Boolean, hasRestore: Boolean, onAdd: (Action) -> Unit) {
     var open by remember { mutableStateOf(false) }
 
     TextButton(onClick = { open = true }, modifier = Modifier.fillMaxWidth().heightIn(min = 54.dp)) {
@@ -818,13 +858,16 @@ private fun AddStepButton(onAdd: (Action) -> Unit) {
     }
 
     if (open) {
-        val choices = listOf(
-            Triple("대기", "다음 단계까지 시간을 둡니다", Action.Delay() as Action),
-            Triple("알림 삭제", "조건에 맞는 알림을 지웁니다", Action.ClearNotification()),
-            Triple("브로드캐스트", "다른 앱에 신호를 보냅니다", Action.Broadcast()),
-            Triple("지하철 위젯 안내", "등록해 둔 네이버 지하철 위젯의 안내를 시작합니다", Action.SubwayWidget()),
-            Triple("이럴 때만 계속", "지금 상태가 조건과 다르면 여기서 멈춥니다", Action.StopUnless())
-        )
+        // 풀릴 때는 되돌리기가 가장 흔한 일이라 맨 위에 둔다. 켜고 끄는 앱도 풀릴 때는 끄기부터 고른다
+        val choices = buildList<Triple<String, String, Action>> {
+            if (exit && !hasRestore) add(Triple("원래대로 되돌리기", "시작할 때 켜거나 끈 것만 그 전 상태로 돌려요", Action.Restore))
+            appToggles.forEach { add(Triple(it.label, "켜거나 꺼요", it.action(turnOn = !exit))) }
+            add(Triple("대기", "다음 단계까지 시간을 둬요", Action.Delay()))
+            add(Triple("알림 삭제", "조건에 맞는 알림을 지워요", Action.ClearNotification()))
+            add(Triple("지하철 위젯 안내", "등록해 둔 네이버 지하철 위젯의 안내를 시작해요", Action.SubwayWidget()))
+            add(Triple("이럴 때만 계속", "지금 상태가 조건과 다르면 여기서 멈춰요", Action.StopUnless()))
+            add(Triple("인텐트 직접 보내기", "받는 앱과 신호를 직접 적어요", Action.Broadcast()))
+        }
         PickerSheet("어떤 단계를 넣을까요?", onClose = { open = false }) {
             itemsIndexed(choices) { i, (label, hint, action) ->
                 if (i > 0) HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
@@ -862,11 +905,24 @@ private fun ActionCard(
         is Action.Delay -> Icons.Outlined.Schedule
         is Action.ClearNotification -> Icons.Outlined.Delete
         is Action.SubwayWidget -> Icons.Outlined.Train
-        is Action.Broadcast -> Icons.AutoMirrored.Outlined.Send
+        is Action.Broadcast -> if (action.toggle() != null) Icons.Outlined.PowerSettingsNew else Icons.AutoMirrored.Outlined.Send
         is Action.StopUnless, is Action.StopIfBluetooth -> Icons.Outlined.FilterAlt
+        is Action.Restore -> Icons.Outlined.Undo
+    }
+    // 켜고 끄는 앱은 무엇을 하는지만 보인다. 비밀번호는 여기에도 찍지 않는다
+    val toggleDetail = (action as? Action.Broadcast)?.let { b ->
+        b.toggle()?.let { (t, on) ->
+            (if (on) "켜기" else "끄기") + when {
+                b.extraValue.isBlank() -> " · " + t.valueLabel + " 비어 있음"
+                isSecretExtra(b.extraName) -> ""
+                else -> " · " + b.extraValue
+            }
+        }
     }
     val detail = when {
         action is Action.Delay -> ""
+        action is Action.Restore -> "켜져 있던 건 그대로 둬요"
+        toggleDetail != null -> toggleDetail
         action is Action.ClearNotification && action.text.isBlank() ->
             action.appLabel.ifBlank { action.packageName.ifBlank { "모든 앱" } } + "의 모든 알림"
         else -> action.summary()
@@ -896,9 +952,10 @@ private fun Action.kindLabel(): String = when (this) {
     is Action.SubwayWidget -> "지하철 위젯 안내"
     is Action.Delay -> "시간 두기"
     is Action.ClearNotification -> "알림 삭제"
-    is Action.Broadcast -> "브로드캐스트"
+    is Action.Broadcast -> toggle()?.first?.label ?: "인텐트 직접 보내기"
     is Action.StopIfBluetooth -> "조건부 중단"
     is Action.StopUnless -> "이럴 때만 계속"
+    is Action.Restore -> "원래대로 되돌리기"
 }
 
 // ─────────────────────────── 공통 뼈대 ───────────────────────────
@@ -1010,54 +1067,12 @@ private fun ActionEditor(action: Action, onChange: (Action) -> Unit) {
             ) { onChange(action.copy(connected = it)) }
         }
 
+        is Action.Restore -> Unit
+
         is Action.Broadcast -> {
-            // 아는 것은 앱이 채운다. 손으로 적을 값은 하나만 남긴다
-            BroadcastPresetRow(action) { onChange(action.withPreset(it)) }
-
-            OutlinedTextField(
-                value = action.action,
-                onValueChange = { onChange(action.copy(action = it)) },
-                label = { Text("액션") },
-                supportingText = { Text("AdGuard는 start 또는 stop") },
-                singleLine = true, modifier = Modifier.fillMaxWidth()
-            )
-            OutlinedTextField(
-                value = action.packageName,
-                onValueChange = { onChange(action.copy(packageName = it)) },
-                label = { Text("받을 앱 패키지명") },
-                singleLine = true, modifier = Modifier.fillMaxWidth()
-            )
-            OutlinedTextField(
-                value = action.className,
-                onValueChange = { onChange(action.copy(className = it)) },
-                label = { Text("리시버 클래스") },
-                supportingText = { Text("비우면 패키지 전체로 보냄") },
-                singleLine = true, modifier = Modifier.fillMaxWidth()
-            )
-            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                OutlinedTextField(
-                    value = action.extraName,
-                    onValueChange = { onChange(action.copy(extraName = it)) },
-                    label = { Text("추가값 이름") },
-                    singleLine = true, modifier = Modifier.weight(1f)
-                )
-                SecretField(
-                    value = action.extraValue,
-                    secret = isSecretExtra(action.extraName),
-                    modifier = Modifier.weight(1f)
-                ) { onChange(action.copy(extraValue = it)) }
-            }
-
-            // WireGuard는 이름이 한 글자만 달라도 아무 일 없이 끝난다. 만들 때 짚어 준다
-            if (action.packageName == WIREGUARD_PACKAGE) {
-                Text(
-                    "추가값은 WireGuard에 있는 터널 이름이어야 합니다. 대소문자까지 똑같아야 하고, " +
-                        "다르면 신호는 가지만 아무 일도 일어나지 않습니다.",
-                    style = MaterialTheme.typography.bodySmall,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant
-                )
-            }
-
+            val toggle = action.toggle()
+            if (toggle != null) ToggleEditor(action, toggle.first, toggle.second, onChange)
+            else RawBroadcastEditor(action, onChange)
             // 저장한 뒤 실행 기록에서 알게 되던 것을 지금 짚는다
             BroadcastBlockedNote(action)
         }
@@ -1065,36 +1080,61 @@ private fun ActionEditor(action: Action, onChange: (Action) -> Unit) {
 }
 
 /**
- * 자주 쓰는 브로드캐스트를 한 번에 채우는 줄.
+ * 켜고 끄는 앱 하나. 사람이 정할 것은 켤지 끌지와 값 하나뿐이다.
  *
- * 지금 값과 같은 일을 하는 것은 눌린 채로 보인다. 켜기↔끄기를 바꿔도 이미 적어 둔
- * 터널 이름이나 비밀번호는 남는다 — 같은 칸을 두 번 적게 하지 않으려는 것이다.
+ * 전에는 프리셋을 골라도 액션·패키지·리시버·추가값 네 칸이 그대로 펼쳐져 있었다.
+ * 앱이 아는 값을 사람 앞에 늘어놓으면 무엇을 적어야 하는지가 묻힌다.
  */
 @Composable
-private fun BroadcastPresetRow(action: Action.Broadcast, onPick: (BroadcastPreset) -> Unit) {
-    val picked = broadcastPresets.firstOrNull { action.matches(it) }
-    Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-        Text(
-            "아는 것부터 고르세요",
-            style = MaterialTheme.typography.titleSmall,
-            color = MaterialTheme.colorScheme.onSurfaceVariant
+private fun ToggleEditor(action: Action.Broadcast, toggle: AppToggle, on: Boolean, onChange: (Action) -> Unit) {
+    Row(horizontalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.fillMaxWidth()) {
+        ChoiceChip("켜기", on, Modifier.weight(1f)) { onChange(action.withPreset(toggle.on)) }
+        ChoiceChip("끄기", !on, Modifier.weight(1f)) { onChange(action.withPreset(toggle.off)) }
+    }
+    SecretField(
+        value = action.extraValue,
+        secret = isSecretExtra(action.extraName),
+        label = toggle.valueLabel,
+        // 터널 이름은 한 글자만 달라도 신호가 조용히 버려진다. 적기 전에 알아야 하는 조건이다
+        supporting = if (action.packageName == WIREGUARD_PACKAGE) "WireGuard 앱의 터널 이름과 대소문자까지 같아야 해요" else null,
+        modifier = Modifier.fillMaxWidth()
+    ) { onChange(action.copy(extraValue = it)) }
+}
+
+/** 프리셋에 없는 신호를 직접 적는 칸들 */
+@Composable
+private fun RawBroadcastEditor(action: Action.Broadcast, onChange: (Action) -> Unit) {
+    OutlinedTextField(
+        value = action.action,
+        onValueChange = { onChange(action.copy(action = it)) },
+        label = { Text("액션") },
+        singleLine = true, modifier = Modifier.fillMaxWidth()
+    )
+    OutlinedTextField(
+        value = action.packageName,
+        onValueChange = { onChange(action.copy(packageName = it)) },
+        label = { Text("받을 앱 패키지명") },
+        singleLine = true, modifier = Modifier.fillMaxWidth()
+    )
+    OutlinedTextField(
+        value = action.className,
+        onValueChange = { onChange(action.copy(className = it)) },
+        label = { Text("리시버 클래스") },
+        supportingText = { Text("비우면 패키지 전체로 보내요") },
+        singleLine = true, modifier = Modifier.fillMaxWidth()
+    )
+    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+        OutlinedTextField(
+            value = action.extraName,
+            onValueChange = { onChange(action.copy(extraName = it)) },
+            label = { Text("추가값 이름") },
+            singleLine = true, modifier = Modifier.weight(1f)
         )
-        // 두 줄로 나눈다. 한 줄에 네 개를 밀어 넣으면 글자가 잘린다
-        broadcastPresets.chunked(2).forEach { pair ->
-            Row(horizontalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.fillMaxWidth()) {
-                pair.forEach { preset ->
-                    ChoiceChip(preset.label, preset === picked, Modifier.weight(1f)) { onPick(preset) }
-                }
-                if (pair.size == 1) Spacer(Modifier.weight(1f))
-            }
-        }
-        picked?.let {
-            Text(
-                it.hint,
-                style = MaterialTheme.typography.bodySmall,
-                color = MaterialTheme.colorScheme.onSurfaceVariant
-            )
-        }
+        SecretField(
+            value = action.extraValue,
+            secret = isSecretExtra(action.extraName),
+            modifier = Modifier.weight(1f)
+        ) { onChange(action.copy(extraValue = it)) }
     }
 }
 
@@ -1109,6 +1149,8 @@ private fun SecretField(
     value: String,
     secret: Boolean,
     modifier: Modifier = Modifier,
+    label: String = "추가값",
+    supporting: String? = null,
     onChange: (String) -> Unit
 ) {
     var shown by remember { mutableStateOf(false) }
@@ -1116,7 +1158,8 @@ private fun SecretField(
     OutlinedTextField(
         value = value,
         onValueChange = onChange,
-        label = { Text("추가값") },
+        label = { Text(label) },
+        supportingText = supporting?.let { { Text(it) } },
         singleLine = true,
         visualTransformation = if (hide) PasswordVisualTransformation() else VisualTransformation.None,
         trailingIcon = if (!secret) null else {

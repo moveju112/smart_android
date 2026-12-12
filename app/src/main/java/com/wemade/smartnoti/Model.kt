@@ -27,7 +27,9 @@ data class Macro(
     val triggers: List<Trigger> = emptyList(),
     val actions: List<Action> = emptyList(),
     /** 목록에서 묶어 두는 이름. 비어 있으면 어느 묶음에도 속하지 않는다 */
-    val folder: String = ""
+    val folder: String = "",
+    /** 시작 조건이 풀릴 때(앱에서 나감, 연결이 끊김) 차례대로 실행한다 */
+    val exitActions: List<Action> = emptyList()
 )
 
 /**
@@ -50,6 +52,22 @@ fun Macro.firstTrigger(): Trigger? = allTriggers().firstOrNull()
 
 /** 저장 형태를 새 형식으로 맞춘다 */
 fun Macro.withTriggers(list: List<Trigger>): Macro = copy(trigger = null, triggers = list)
+
+/**
+ * 이 트리거로 시작한 상태가 끝나는 사건. 끝이 없는 트리거(알림, 도착)는 null.
+ *
+ * 앱 활성화는 자기 자신을 돌려준다 — 그 앱에서 나가는 것은 다른 앱이 앞에 오는 것으로 알아채므로
+ * 엔진이 따로 본다.
+ */
+fun Trigger.release(): Trigger? = when (this) {
+    is Trigger.AppActive -> this
+    is Trigger.Bluetooth -> copy(connected = !connected)
+    is Trigger.Wifi -> copy(connected = !connected)
+    is Trigger.Notification, is Trigger.Arrival -> null
+}
+
+/** 풀릴 때 단계를 둘 수 있는 매크로인지 */
+fun Macro.canRelease(): Boolean = allTriggers().any { it.release() != null }
 
 @Serializable
 sealed class Trigger {
@@ -131,6 +149,10 @@ sealed class Action {
     /** 조건이 맞지 않으면 남은 액션을 실행하지 않고 멈춘다 */
     @Serializable
     data class StopUnless(val condition: Condition = Condition.Wifi()) : Action()
+
+    /** 시작할 때 켜거나 끈 것을 그 전 상태로 돌린다. 풀릴 때 단계에서만 쓴다 */
+    @Serializable
+    data object Restore : Action()
 }
 
 /**
@@ -269,6 +291,8 @@ data class ClearRule(
 fun Macro.asClearRule(): ClearRule? {
     // 트리거가 여럿이면 한 문장으로 접을 수 없다
     if (allTriggers().size > 1) return null
+    // 풀릴 때 단계는 한 장짜리 화면에 자리가 없다
+    if (exitActions.isNotEmpty()) return null
     val trig = firstTrigger() as? Trigger.Notification ?: return null
     val clear = actions.lastOrNull() as? Action.ClearNotification ?: return null
     // 앞에 올 수 있는 건 대기 하나뿐. 그 이상 엮여 있으면 직접 짜기로 다룬다
@@ -330,7 +354,8 @@ fun ClearRule.summary(): String = parts().flat()
  */
 fun Macro.oneLine(): String = asClearRule()?.summary()
     ?: (allTriggers().joinToString(" 또는 ") { it.summary() }.ifBlank { "언제인지 안 정함" } +
-        if (actions.isEmpty()) " · 하는 일 없음" else " · " + actions.joinToString(", ") { it.summary() })
+        (if (actions.isEmpty()) " · 하는 일 없음" else " · " + actions.joinToString(", ") { it.summary() }) +
+        (if (exitActions.isEmpty()) "" else " · 풀리면 " + exitActions.joinToString(", ") { it.summary() }))
 
 /**
  * 1800초가 몇 분인지 사람이 세지 않게 한다.
@@ -420,6 +445,7 @@ fun Action.parts(): List<Part> = when (this) {
         Part.Plain(" " + (if (connected) "연결됐으면" else "끊겼으면") + " 중단")
     )
     is Action.StopUnless -> condition.parts()
+    is Action.Restore -> listOf(Part.Plain("원래대로 되돌리기"))
 }
 
 fun Action.summary(): String = parts().flat()
@@ -542,6 +568,42 @@ val broadcastPresets = listOf(
     )
 )
 
+/**
+ * 켜기·끄기 짝으로 다루는 앱.
+ *
+ * 브로드캐스트 네 칸은 앱이 알고 있고, 사람이 정할 것은 켤지 끌지와 값 하나뿐이다.
+ * 단계 목록에도 이 이름으로 보인다 — 「브로드캐스트」는 무엇을 하는지 말해 주지 않는다.
+ */
+data class AppToggle(
+    val label: String,
+    val valueLabel: String,
+    val on: BroadcastPreset,
+    val off: BroadcastPreset,
+    /** 켜지면 늘 안드로이드 VPN으로 잡히는지. 아니면 VPN이 없다는 것만으로 꺼져 있다고 단정하지 않는다 */
+    val alwaysVpn: Boolean
+) {
+    fun action(turnOn: Boolean): Action.Broadcast = (if (turnOn) on else off).action
+}
+
+val appToggles = listOf(
+    AppToggle("WireGuard 터널", "터널 이름", broadcastPresets[0], broadcastPresets[1], alwaysVpn = true),
+    // AdGuard는 VPN 없이 도는 방식도 있다. 켜질 때 VPN 주소를 한 번 본 뒤부터 상태를 판단한다
+    AppToggle("AdGuard 보호", "자동화 비밀번호", broadcastPresets[2], broadcastPresets[3], alwaysVpn = false)
+)
+
+/** 이 브로드캐스트가 어느 앱을 켜는지 끄는지. 직접 적은 것이면 null */
+fun Action.Broadcast.toggle(): Pair<AppToggle, Boolean>? = appToggles.firstNotNullOfOrNull { t ->
+    when {
+        matches(t.on) -> t to true
+        matches(t.off) -> t to false
+        else -> null
+    }
+}
+
+/** 켜기는 끄기로, 끄기는 켜기로. 적어 둔 값은 그대로 둔다 */
+fun Action.Broadcast.flipped(): Action.Broadcast? =
+    toggle()?.let { (t, on) -> withPreset(if (on) t.off else t.on) }
+
 /** 프리셋을 지금 값에 얹는다. 추가값 이름이 같으면 이미 적어 둔 값은 남긴다 — 켜기↔끄기를 바꿔도 터널 이름은 그대로다 */
 fun Action.Broadcast.withPreset(preset: BroadcastPreset): Action.Broadcast =
     preset.action.copy(extraValue = if (preset.action.extraName == extraName) extraValue else "")
@@ -569,7 +631,7 @@ private fun Action.Broadcast.broadcastParts(): List<Part> = buildList {
         // 프리셋 이름은 앱이 붙인 말이다. 사람이 정한 것은 그 뒤의 값 하나뿐이다
         add(Part.Plain(known.label))
     } else {
-        add(Part.Plain("브로드캐스트 "))
+        add(Part.Plain("인텐트 "))
         add(Part.Value(action.ifBlank { className.ifBlank { packageName } }))
     }
     // 비밀값은 목록에도 내보내지 않는다
@@ -598,12 +660,21 @@ fun Macro.saveProblem(): String? {
             (it.place.latitude == 0.0 && it.place.longitude == 0.0) || it.place.radiusMeters < 20
         ) return "도착 장소와 반경을 정해 주세요."
     }
-    actions.filterIsInstance<Action.SubwayWidget>().forEach {
+    (actions + exitActions).filterIsInstance<Action.SubwayWidget>().forEach {
         if (it.departure.isBlank() || it.destination.isBlank() ||
             it.departure.trim() == it.destination.trim()
         ) return "위젯에 표시된 서로 다른 출발역과 도착역을 적어 주세요."
     }
-    val conditions = actions.mapNotNull { (it as? Action.StopUnless)?.condition }
+    if (exitActions.isNotEmpty() && !canRelease()) {
+        return "풀릴 때 단계는 앱·블루투스·와이파이 조건에만 쓸 수 있어요. 풀릴 때 단계를 빼 주세요."
+    }
+    if (Action.Restore in actions) return "원래대로 되돌리기는 풀릴 때 단계에만 넣을 수 있어요."
+    // 이름이 비면 신호는 가지만 받는 앱이 조용히 버린다
+    (actions + exitActions).filterIsInstance<Action.Broadcast>().forEach {
+        val toggle = it.toggle() ?: return@forEach
+        if (it.extraValue.isBlank()) return toggle.first.label + "의 " + toggle.first.valueLabel + " 칸을 채워 주세요."
+    }
+    val conditions = (actions + exitActions).mapNotNull { (it as? Action.StopUnless)?.condition }
     conditions.forEach { condition ->
         if (condition is Condition.Battery && condition.atLeast > condition.atMost) {
             return "배터리 조건의 최소가 최대보다 큽니다. 이대로면 이 매크로는 늘 거기서 멈춥니다."

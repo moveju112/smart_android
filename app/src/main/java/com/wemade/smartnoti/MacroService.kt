@@ -76,11 +76,13 @@ class MacroService : NotificationListenerService() {
 
     /** 주소가 맞는 블루투스 매크로를 돌린다. 알림으로 알았든 다시 물어서 알았든 같은 길을 탄다 */
     private fun fireBluetooth(address: String?, connected: Boolean) {
-        fire { trigger ->
+        val matches = { trigger: Trigger ->
             trigger is Trigger.Bluetooth &&
                 trigger.connected == connected &&
                 (trigger.address.isBlank() || trigger.address.equals(address, ignoreCase = true))
         }
+        releaseWhere(matches)
+        fire(matches)
     }
 
     /**
@@ -138,6 +140,11 @@ class MacroService : NotificationListenerService() {
                     if (now.isEmpty()) "블루투스 · 지금 붙어 있는 기기 없음"
                     else "블루투스 · 지금 붙어 있는 기기 " + now.joinToString(", ")
                 )
+                // 엔진이 꺼진 사이 연결이 바뀌었을 수 있다. 기다리던 상태가 이미 되었으면 지금 푼다
+                releaseWhere { end ->
+                    end is Trigger.Bluetooth &&
+                        evaluate(Condition.Bluetooth(end.address, end.deviceName, end.connected))
+                }
                 return@askConnectedDevices
             }
             val gone = connectedDevices - now
@@ -168,12 +175,14 @@ class MacroService : NotificationListenerService() {
         override fun onAvailable(network: Network) {
             if (wifiUp) return
             wifiUp = true
+            releaseWhere { it is Trigger.Wifi && it.connected }
             fire { it is Trigger.Wifi && it.connected }
         }
 
         override fun onLost(network: Network) {
             if (!wifiUp) return
             wifiUp = false
+            releaseWhere { it is Trigger.Wifi && !it.connected }
             fire { it is Trigger.Wifi && !it.connected }
         }
     }
@@ -200,6 +209,8 @@ class MacroService : NotificationListenerService() {
             cm.registerNetworkCallback(request, wifiCallback)
         }
         instance = this
+        // 엔진이 꺼진 사이 와이파이가 바뀌었을 수 있다. 이미 풀린 상태면 지금 푼다
+        releaseWhere { it is Trigger.Wifi && it.connected == wifiUp }
         arrivalJob?.cancel()
         arrivalJob = scope.launch(Dispatchers.Main) {
             MacroStore.macros.collect { arrivalMonitor.refresh() }
@@ -207,7 +218,8 @@ class MacroService : NotificationListenerService() {
         appJob?.cancel()
         appJob = scope.launch {
             MacroStore.macros.map { it.activeAppTargets() }.distinctUntilChanged().collectLatest { targets ->
-                if (targets.isNotEmpty()) watchAppChanges { pkg ->
+                if (targets.isNotEmpty()) watchAppChanges(onSettle = ::settleApps) { pkg ->
+                    settleApps(pkg)
                     if (pkg in targets) fire { it is Trigger.AppActive && it.packageName == pkg }
                 }
             }
@@ -283,9 +295,67 @@ class MacroService : NotificationListenerService() {
      * 트리거가 여럿이면 그중 하나만 걸려도 돈다.
      */
     private fun fire(matches: (Trigger) -> Boolean) {
-        MacroStore.macros.value
-            .filter { macro -> macro.enabled && macro.allTriggers().any(matches) }
-            .forEach { macro -> launchMacro(macro, force = false) }
+        MacroStore.macros.value.filter { it.enabled }.forEach { macro ->
+            val trigger = macro.allTriggers().firstOrNull(matches) ?: return@forEach
+            launchMacro(macro, force = false, trigger = trigger)
+        }
+    }
+
+    /** 앱에서 나간 뒤 풀릴 때 단계를 돌리기까지 기다리는 것. 그 안에 돌아오면 거둔다 */
+    private val leaving = mutableMapOf<Long, Job>()
+
+    /**
+     * 지금 앞에 있는 앱을 기준으로 앱 활성화로 걸린 매크로를 맞춘다.
+     *
+     * 나간 순간이 아니라 「지금 무엇이 앞에 있는가」로 판단한다. 엔진이 정리됐다 살아나
+     * 나간 순간을 놓쳤어도, 다음에 앞에 온 앱을 보고 풀 수 있다.
+     */
+    @Synchronized
+    private fun settleApps(foreground: String) {
+        OpenRuns.all(this).forEach { (id, run) ->
+            val trigger = run.trigger as? Trigger.AppActive ?: return@forEach
+            // 이미 풀리는 중이면 다시 풀지 않는다. 돌아온 것은 시작 쪽([launchMacro])이 거둔다
+            if (run.releasing) return@forEach
+            if (trigger.packageName == foreground) {
+                leaving.remove(id)?.cancel()
+            } else if (leaving[id]?.isActive != true) {
+                val name = trigger.appLabel.ifBlank { trigger.packageName }
+                leaving[id] = scope.launch {
+                    delay(LEAVE_GRACE_MILLIS)
+                    leaving.remove(id)
+                    release(id, name + "에서 나감")
+                }
+            }
+        }
+    }
+
+    /** 걸려 있던 매크로 중 이 사건으로 풀리는 것을 푼다 */
+    private fun releaseWhere(event: (Trigger) -> Boolean) {
+        OpenRuns.all(this).forEach { (id, run) ->
+            val end = run.trigger.release() ?: return@forEach
+            if (!run.releasing && end !is Trigger.AppActive && event(end)) release(id, end.summary())
+        }
+    }
+
+    /**
+     * 풀릴 때 단계를 돈다.
+     *
+     * 시작 쪽이 아직 대기 중이면 거둔다 — 앱에서 이미 나갔는데 30초 뒤 터널을 켜면 안 된다.
+     */
+    @Synchronized
+    private fun release(macroId: Long, why: String) {
+        val macro = MacroStore.find(macroId)
+        val run = OpenRuns.get(this, macroId) ?: return
+        if (run.releasing) return
+        if (macro == null || !macro.enabled) {
+            OpenRuns.drop(this, macroId)
+            return
+        }
+        OpenRuns.put(this, macroId, run.copy(releasing = true))
+        running.remove(macroId)?.cancel()
+        Alarms.dropWait(this, macroId)
+        RunLog.add("풀림 · " + why + " · " + macro.name)
+        launchMacro(macro, force = false, exit = true)
     }
 
     /**
@@ -386,6 +456,9 @@ class MacroService : NotificationListenerService() {
      * 이어가기 전에 지금 붙어 있는 것이 무엇인지 먼저 다시 묻는다.
      */
     fun resume(macro: Macro, fromIndex: Int) {
+        // 풀릴 때 단계의 대기는 음수로 적혀 있다 ([handOff])
+        val exit = fromIndex < 0
+        val index = if (exit) -fromIndex - 1 else fromIndex
         // 기다리는 사이에 꺼 두었을 수 있다. 알람 쪽에서도 보지만 여기서도 막는다 —
         // 이 문이 열려 있으면 꺼 둔 매크로가 브로드캐스트를 쏜다
         if (!macro.enabled) {
@@ -394,7 +467,7 @@ class MacroService : NotificationListenerService() {
         }
         scope.launch {
             syncConnectedQuietly()
-            launchMacro(macro, force = false, fromIndex = fromIndex)
+            launchMacro(macro, force = false, fromIndex = index, exit = exit)
         }
     }
 
@@ -409,14 +482,39 @@ class MacroService : NotificationListenerService() {
     }
 
     @Synchronized
-    private fun launchMacro(macro: Macro, force: Boolean, fromIndex: Int = 0): Job? {
+    private fun launchMacro(
+        macro: Macro,
+        force: Boolean,
+        fromIndex: Int = 0,
+        trigger: Trigger? = null,
+        exit: Boolean = false
+    ): Job? {
+        // 풀릴 때 할 일이 있으면 걸린 상태를 적는다. 이미 걸려 있으면 같은 상태 안에 있는 것이라 다시 돌지 않는다
+        if (!force && !exit && fromIndex == 0 && trigger?.release() != null && macro.exitActions.isNotEmpty()) {
+            val open = OpenRuns.get(this, macro.id)
+            if (open != null) {
+                // 풀리는 도중에 돌아왔다. 아직 되돌리지 않은 것은 그대로 두고 걸린 상태로 되돌린다
+                if (open.releasing) {
+                    running.remove(macro.id)?.cancel()
+                    Alarms.dropWait(this, macro.id)
+                    OpenRuns.put(this, macro.id, open.copy(releasing = false))
+                    RunLog.add("풀리던 중 돌아옴 · 남은 풀릴 때 단계를 거둠 · " + macro.name)
+                }
+                return null
+            }
+            if (running[macro.id]?.isActive == true) return null
+            OpenRuns.put(this, macro.id, OpenRun(trigger, since = System.currentTimeMillis()))
+        }
         if (running[macro.id]?.isActive == true) return null
+        val steps = if (exit) macro.exitActions else macro.actions
         val job = scope.launch {
             EngineState.markRunning(macro.id, true)
             Log.i(TAG, "실행: ${macro.name}")
             RunLog.add(
                 when {
                     force -> "▶ ${macro.name} · 지금 실행"
+                    exit && fromIndex > 0 -> "▶ ${macro.name} · 풀릴 때 대기 뒤 이어서"
+                    exit -> "▶ ${macro.name} · 풀릴 때"
                     fromIndex > 0 -> "▶ ${macro.name} · 대기 뒤 이어서"
                     else -> "▶ ${macro.name}"
                 }
@@ -424,20 +522,22 @@ class MacroService : NotificationListenerService() {
             // 이번 실행이 무엇으로 끝났는지. 목록이 이 값을 한 줄로 보여 준다
             var outcome = MacroHistory.Outcome.Ran
             var handedOff = false
+            // 돌아와서 거둔 풀릴 때 단계는 끝난 것이 아니다. 걸린 상태를 지우면 되돌릴 것을 잃는다
+            var cancelled = false
             try {
                 var at = fromIndex
-                while (at < macro.actions.size) {
-                    val action = macro.actions[at]
+                while (at < steps.size) {
+                    val action = steps[at]
 
                     // 긴 대기는 알람에 맡기고 이 실행은 여기서 끝낸다.
                     // 프로세스가 정리돼도 시각이 되면 시스템이 깨워 남은 단계를 이어간다
                     if (!force && action is Action.Delay && action.seconds >= Alarms.HANDOFF_SECONDS) {
-                        handOff(macro, at + 1, action.seconds)
+                        handOff(macro, if (exit) -(at + 2) else at + 1, action.seconds)
                         handedOff = true
                         break
                     }
 
-                    when (runAction(action, force)) {
+                    when (runAction(action, force, macro.id)) {
                         Done.Stop -> {
                             Log.i(TAG, "중단: ${macro.name}")
                             RunLog.add("■ 조건이 맞지 않아 멈춤 · ${macro.name}")
@@ -450,8 +550,13 @@ class MacroService : NotificationListenerService() {
                     }
                     at++
                 }
+            } catch (e: kotlinx.coroutines.CancellationException) {
+                cancelled = true
+                throw e
             } finally {
                 EngineState.markRunning(macro.id, false)
+                // 풀릴 때 단계를 끝까지 돌았으면 걸린 상태도 끝난다. 중간에 멈춰도 같다 — 다시 풀 일은 없다
+                if (exit && !handedOff && !cancelled) OpenRuns.drop(this@MacroService, macro.id)
                 // 알람에 넘긴 것은 아직 끝난 것이 아니다. 그때는 대기 표시가 이 자리를 대신한다
                 if (!handedOff) {
                     MacroHistory.record(this@MacroService, macro.id, outcome)
@@ -490,7 +595,7 @@ class MacroService : NotificationListenerService() {
     private enum class Done { Ok, Failed, Stop }
 
     /** 액션 하나 실행 */
-    private suspend fun runAction(action: Action, force: Boolean): Done {
+    private suspend fun runAction(action: Action, force: Boolean, macroId: Long): Done {
         var failed = false
         when (action) {
             is Action.SubwayWidget -> {
@@ -545,34 +650,88 @@ class MacroService : NotificationListenerService() {
             }
 
             is Action.Broadcast -> {
-                val intent = broadcastIntent(action)
-
-                // 무엇을 보내는지 그대로 남긴다. 터널 이름 한 글자가 달라도 아무 일이 일어나지 않는다
-                val what = buildString {
-                    append(action.action)
-                    if (action.extraName.isNotBlank()) {
-                        append(" · ").append(action.extraName).append("=").append(action.extraValue)
+                val toggle = action.toggle()
+                // 켜기·끄기라면 보내기 전 상태를 본다. 풀릴 때 되돌릴 것은 지금만 알 수 있다
+                val before = if (toggle != null) vpnAddresses() else emptySet()
+                if (toggle != null && !force) {
+                    val wasOn = isTargetOn(before, VpnMarks.get(this, action.vpnKey()), toggle.first.alwaysVpn)
+                    val undo = undoFor(action, wasOn)
+                    if (OpenRuns.get(this, macroId) != null) {
+                        if (undo != null) OpenRuns.addUndo(this, macroId, undo)
+                        RunLog.add(
+                            toggle.first.label + " · 전에는 " + when (wasOn) {
+                                true -> "켜져 있음"
+                                false -> "꺼져 있음"
+                                null -> "알 수 없음 · 풀릴 때 그대로 둠"
+                            }
+                        )
                     }
                 }
+                val done = send(action)
+                if (toggle != null && done == Done.Ok) learnMark(action, toggle.second, before)
+                if (done != Done.Ok) return done
+            }
 
-                // 보내기 전에 막힐 자리를 먼저 본다. 보내고 나면 실패해도 알 길이 없다
-                val blocked = broadcastBlockedReason(this, action)
-                if (blocked != null) {
-                    RunLog.add("브로드캐스트 보내지 못함 · $blocked")
-                    Log.w(TAG, "브로드캐스트 막힘: $blocked")
-                    return Done.Failed
-                }
-
-                runCatching { sendBroadcast(intent) }
-                    .onSuccess { RunLog.add("브로드캐스트 전송 · $what → ${action.packageName}") }
-                    .onFailure {
-                        Log.w(TAG, "브로드캐스트 실패: ${it.message}")
-                        RunLog.add("브로드캐스트 실패 · ${it.message}")
-                        failed = true
-                    }
+            is Action.Restore -> {
+                val run = OpenRuns.get(this, macroId)
+                val undo = run?.undo.orEmpty()
+                if (undo.isEmpty()) RunLog.add("되돌릴 것 없음 · 시작할 때 바꾼 것이 없음")
+                // 나중에 바꾼 것부터 되돌린다
+                undo.asReversed().forEach { if (send(it) != Done.Ok) failed = true }
+                // 두 번 되돌리지 않게 비운다
+                if (run != null) OpenRuns.put(this, macroId, run.copy(undo = emptyList()))
             }
         }
         return if (failed) Done.Failed else Done.Ok
+    }
+
+    /** 브로드캐스트 하나를 보낸다. 막힐 자리를 먼저 보고, 무엇을 보냈는지 남긴다 */
+    private fun send(action: Action.Broadcast): Done {
+        val intent = broadcastIntent(action)
+
+        // 무엇을 보내는지 그대로 남긴다. 터널 이름 한 글자가 달라도 아무 일이 일어나지 않는다.
+        // 비밀번호는 기록에도 남기지 않는다
+        val what = buildString {
+            append(action.action)
+            if (action.extraName.isNotBlank()) {
+                append(" · ").append(action.extraName).append("=")
+                append(if (isSecretExtra(action.extraName)) "••••" else action.extraValue)
+            }
+        }
+
+        // 보내기 전에 막힐 자리를 먼저 본다. 보내고 나면 실패해도 알 길이 없다
+        val blocked = broadcastBlockedReason(this, action)
+        if (blocked != null) {
+            RunLog.add("브로드캐스트 보내지 못함 · " + blocked)
+            Log.w(TAG, "브로드캐스트 막힘: " + blocked)
+            return Done.Failed
+        }
+
+        return runCatching { sendBroadcast(intent) }
+            .onSuccess { RunLog.add("브로드캐스트 전송 · " + what + " → " + action.packageName) }
+            .onFailure {
+                Log.w(TAG, "브로드캐스트 실패: " + it.message)
+                RunLog.add("브로드캐스트 실패 · " + it.message)
+            }
+            .fold({ Done.Ok }, { Done.Failed })
+    }
+
+    /**
+     * 켜기·끄기 뒤 달라진 VPN 주소를 그 대상의 것으로 적는다.
+     *
+     * 받는 앱이 터널을 올리는 데 몇 초 걸린다. 단계를 붙잡지 않도록 따로 지켜본다.
+     */
+    private fun learnMark(action: Action.Broadcast, turnsOn: Boolean, before: Set<String>) {
+        scope.launch {
+            repeat(20) {
+                delay(500)
+                val mark = learnedMark(turnsOn, before, vpnAddresses())
+                if (mark.isNotEmpty()) {
+                    VpnMarks.put(this@MacroService, action.vpnKey(), mark)
+                    return@launch
+                }
+            }
+        }
     }
 
     companion object {
