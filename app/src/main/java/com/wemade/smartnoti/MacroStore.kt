@@ -195,13 +195,16 @@ object RunLog {
     fun attach(context: Context) {
         if (home != null) return
         home = context.applicationContext
+        TraceLog.attach(context)
         val f = file() ?: return
         if (!f.exists()) return
         val past = runCatching { f.readLines() }.getOrDefault(emptyList())
         _lines.value = past.takeLast(MAX_LINES).asReversed()
     }
 
-    fun add(message: String) {
+    /** 남의 알림 문구가 든 줄은 [secret]으로 부른다. 자세한 기록에는 옮겨 적지 않는다 */
+    fun add(message: String, secret: Boolean = false) {
+        TraceLog.add("실행", if (secret) "알림 문구가 있어 앱의 실행 기록에만 남김" else message)
         val line = java.time.LocalDateTime.now().format(stampFormat) + "  " + message
         _lines.value = (listOf(line) + _lines.value).take(MAX_LINES)
         val f = file() ?: return

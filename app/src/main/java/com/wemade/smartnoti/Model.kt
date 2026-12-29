@@ -93,17 +93,22 @@ sealed class Trigger {
         val connected: Boolean = true
     ) : Trigger()
 
-    /** 와이파이가 붙거나 떨어질 때 */
+    /** 와이파이가 붙거나 떨어질 때. 이름을 적으면 그 와이파이만 본다 */
     @Serializable
-    data class Wifi(val connected: Boolean = true) : Trigger()
+    data class Wifi(val connected: Boolean = true, val names: List<String> = emptyList()) : Trigger()
 
-    /** 시간대 안에서 장소 경계를 넘어올 때만 실행한다. 요일은 월요일=1이다 */
+    /**
+     * 시간대 안에서 장소 경계를 넘어올 때만, 시간대마다 한 번 실행한다. 요일은 월요일=1이다.
+     *
+     * restWifi는 집·회사처럼 나서기 전에 붙어 있는 와이파이다. 붙어 있는 동안은 위치를 보지 않는다.
+     */
     @Serializable
     data class Arrival(
         val place: Condition.Place = Condition.Place(),
         val fromMinute: Int = 420,
         val toMinute: Int = 600,
-        val days: Set<Int> = setOf(1, 2, 3, 4, 5)
+        val days: Set<Int> = setOf(1, 2, 3, 4, 5),
+        val restWifi: List<String> = emptyList()
     ) : Trigger()
 }
 
@@ -114,6 +119,20 @@ sealed class Action {
     data class SubwayWidget(
         val departure: String = "",
         val destination: String = ""
+    ) : Action()
+
+    /**
+     * 하루 한 번 켜는 「오늘의 버튼」을 서버에 직접 켜 달라고 한다. 이미 켜져 있으면 두고 간다.
+     *
+     * 켜면 그날은 되돌릴 수 없다. 그래서 켜도 되는 요일과 시간대를 단계 자신이 들고 있고,
+     * 「지금 실행」으로는 켜지 않는다.
+     */
+    @Serializable
+    data class DayButton(
+        val address: String = "",
+        val fromMinute: Int = 480,
+        val toMinute: Int = 600,
+        val days: Set<Int> = setOf(1, 2, 3, 4, 5)
     ) : Action()
 
     /** 지정한 앱의 알림을 지운다. text가 비면 그 앱 알림 전부 */
@@ -412,14 +431,21 @@ fun Trigger.parts(): List<Part> = when (this) {
         Part.Value(deviceName.ifBlank { address.ifBlank { "모든 기기" } }),
         Part.Plain(" 블루투스 " + if (connected) "연결" else "해제")
     )
-    is Trigger.Wifi -> listOf(Part.Plain("와이파이 " + if (connected) "연결" else "해제"))
+    is Trigger.Wifi -> buildList {
+        val wanted = wantedNames()
+        if (wanted.isNotEmpty()) add(Part.Value(wanted.joinToString(", ")))
+        add(Part.Plain((if (wanted.isEmpty()) "" else " ") + "와이파이 " + if (connected) "연결" else "해제"))
+    }
     is Trigger.Arrival -> listOf(
         Part.Value(place.label.ifBlank { "지정 장소" }),
         Part.Plain(" 도착 · "),
         Part.Value("${clockText(fromMinute)}~${clockText(toMinute)}"),
-        Part.Plain(" · " + days.sorted().joinToString(" ") { listOf("월", "화", "수", "목", "금", "토", "일").getOrElse(it - 1) { "?" } })
+        Part.Plain(" · " + daysText(days))
     )
 }
+
+private fun daysText(days: Set<Int>): String =
+    days.sorted().joinToString(" ") { listOf("월", "화", "수", "목", "금", "토", "일").getOrElse(it - 1) { "?" } }
 
 fun Trigger.summary(): String = parts().flat()
 
@@ -427,6 +453,11 @@ fun Action.parts(): List<Part> = when (this) {
     is Action.SubwayWidget -> listOf(
         Part.Plain("지하철 안내 · "), Part.Value(departure.ifBlank { "출발역" }),
         Part.Plain(" → "), Part.Value(destination.ifBlank { "도착역" })
+    )
+    is Action.DayButton -> listOf(
+        Part.Plain("오늘의 버튼 켜기 · "),
+        Part.Value("${clockText(fromMinute)}~${clockText(toMinute)}"),
+        Part.Plain(" · " + daysText(days))
     )
     is Action.ClearNotification -> buildList {
         add(Part.Value(appLabel.ifBlank { packageName.ifBlank { "모든 앱" } }))
@@ -664,6 +695,16 @@ fun Macro.saveProblem(): String? {
         if (it.departure.isBlank() || it.destination.isBlank() ||
             it.departure.trim() == it.destination.trim()
         ) return "위젯에 표시된 서로 다른 출발역과 도착역을 적어 주세요."
+    }
+    if (exitActions.any { it is Action.DayButton }) return "오늘의 버튼 켜기는 풀릴 때 단계에 넣을 수 없어요."
+    actions.filterIsInstance<Action.DayButton>().forEach {
+        if (dayButtonUrl(it.address) == null) return "오늘의 버튼 주소를 https://로 시작하는 사이트 주소로 적어 주세요."
+        if (it.days.isEmpty() || it.days.any { day -> day !in 1..7 }) return "버튼을 켤 요일을 골라 주세요."
+        if (it.fromMinute !in 0..1439 || it.toMinute !in 0..1439) return "시간대를 확인해 주세요."
+        // 켜면 그날은 되돌릴 수 없다. 아무 데서나 걸리는 조건에는 묶지 못하게 한다
+        if (allTriggers().isEmpty() || allTriggers().any { t ->
+                t !is Trigger.Wifi || !t.connected || t.wantedNames().isEmpty()
+            }) return "오늘의 버튼은 이름을 적은 와이파이가 연결될 때만 쓸 수 있어요."
     }
     if (exitActions.isNotEmpty() && !canRelease()) {
         return "풀릴 때 단계는 앱·블루투스·와이파이 조건에만 쓸 수 있어요. 풀릴 때 단계를 빼 주세요."

@@ -10,9 +10,6 @@ import android.content.IntentFilter
 import android.content.pm.PackageManager
 import android.os.Build
 import android.net.ConnectivityManager
-import android.net.Network
-import android.net.NetworkCapabilities
-import android.net.NetworkRequest
 import android.service.notification.NotificationListenerService
 import android.service.notification.StatusBarNotification
 import android.util.Log
@@ -42,12 +39,69 @@ class MacroService : NotificationListenerService() {
     private val connectedDevices = mutableSetOf<String>()   // 지금 붙어 있는 블루투스 기기 주소
     private var connectivity: ConnectivityManager? = null
     private var seeded = false   // 붙어 있는 기기를 한 번이라도 물어봤는지
-    private val arrivalMonitor by lazy { ArrivalMonitor(this) { launchMacro(it, force = false) } }
+    private val arrivalMonitor by lazy { ArrivalMonitor(this, { wifi.state.name }) { launchMacro(it, force = false) } }
     private var arrivalJob: Job? = null
     private var appJob: Job? = null
 
     /** 권한 변경과 감시 알람이 같은 위치 구독 갱신 경로를 사용한다 */
     fun refreshArrival() { arrivalMonitor.refresh() }
+
+    /** 곧 지하철 안내를 켤 시간이면 위젯이 비어 있지 않은지 미리 본다 */
+    fun prepareSubway() {
+        val now = java.time.LocalDateTime.now()
+        val soon = MacroStore.macros.value.any { macro ->
+            macro.enabled && macro.actions.any { it is Action.SubwayWidget } &&
+                macro.allTriggers().any { it is Trigger.Arrival && it.isWatched(now) }
+        }
+        if (soon) scope.launch { fillSubway() }
+    }
+
+    /** 역에 도착하기 전에 알아야 고칠 수 있다. 같은 이유는 엔진이 떠 있는 동안 한 번만 알린다 */
+    private suspend fun fillSubway(changed: Boolean = false) {
+        val users = MacroStore.macros.value.filter { macro -> macro.enabled && macro.actions.any { it is Action.SubwayWidget } }
+        if (users.isEmpty()) return
+        val problem = SubwayWidgets.prepare(this)
+        if (problem == subwayProblem && !changed) return
+        subwayProblem = problem
+        if (problem != null) RunLog.add("지하철 위젯 준비 안 됨 · $problem")
+        users.forEach { if (problem != null) Notify.failed(this, it, problem) else Notify.clearFailed(this, it) }
+    }
+
+    private var subwayProblem: String? = null
+
+    /**
+     * 품은 지하철 위젯의 상태가 지난번과 달라졌으면 그때를 적고 바로 되살려 본다.
+     *
+     * 네이버는 사람이 건드리지 않아도 위젯의 경로를 잃는다. 언제 잃는지 알아야 까닭을 좁힐 수 있어
+     * 네이버 지도의 버전과 업데이트 시각, 폰을 켠 뒤 지난 시간을 함께 남긴다.
+     */
+    fun watchSubway() {
+        if (MacroStore.macros.value.none { macro -> macro.enabled && macro.actions.any { it is Action.SubwayWidget } }) return
+        scope.launch {
+            if (!SubwayWidgets.hasAny(this@MacroService)) return@launch
+            val now = SubwayWidgets.conditions(this@MacroService)
+            val prefs = getSharedPreferences("subway_watch", Context.MODE_PRIVATE)
+            val before = prefs.getString("condition", null)
+            val seenAt = prefs.getLong("at", 0L)
+            prefs.edit().putString("condition", now).putLong("at", System.currentTimeMillis()).apply()
+            if (now == before) return@launch
+            val naver = runCatching {
+                packageManager.getPackageInfo(NAVER_MAP, 0).let { "${it.versionName} (${clock(it.lastUpdateTime)} 설치)" }
+            }.getOrDefault("모름")
+            TraceLog.add("지하철", "위젯 상태 바뀜 · ${before ?: "처음 봄"} ⇒ $now · " +
+                "지난 확인 ${if (seenAt > 0) clock(seenAt) else "없음"} · 네이버 $naver · " +
+                "폰 켠 뒤 ${android.os.SystemClock.elapsedRealtime() / 60_000}분")
+            if (before != null) fillSubway(changed = true)
+        }
+    }
+
+    private fun clock(millis: Long) = java.time.Instant.ofEpochMilli(millis)
+        .atZone(java.time.ZoneId.systemDefault()).toLocalDateTime().withNano(0).toString()
+
+    /** 그 앱이 이 채널의 알림을 지금 띄우고 있는가 */
+    fun isShowing(packageName: String, channel: String): Boolean =
+        runCatching { activeNotifications.any { it.packageName == packageName && it.notification.channelId == channel } }
+            .getOrDefault(false)
 
     /** 테스트는 조건만 읽고 도착 기록을 소비하지 않는다 */
     fun describeArrival(trigger: Trigger.Arrival): String = arrivalMonitor.describe(trigger)
@@ -167,23 +221,56 @@ class MacroService : NotificationListenerService() {
             checkSelfPermission(android.Manifest.permission.BLUETOOTH_CONNECT) ==
             PackageManager.PERMISSION_GRANTED
 
-    // 2. 와이파이 연결/해제.
-    // 콜백을 걸면 이미 붙어 있는 와이파이에도 onAvailable이 한 번 오므로,
-    // 시작 시점의 상태를 미리 넣어두고 상태가 실제로 바뀔 때만 매크로를 돌린다
-    private var wifiUp = false
-    private val wifiCallback = object : ConnectivityManager.NetworkCallback() {
-        override fun onAvailable(network: Network) {
-            if (wifiUp) return
-            wifiUp = true
-            releaseWhere { it is Trigger.Wifi && it.connected }
-            fire { it is Trigger.Wifi && it.connected }
-        }
+    // 2. 와이파이 연결/해제. 상태가 실제로 바뀔 때만 매크로를 돌린다
+    private val wifi = WifiWatch(onSeen = ::settleWifi) { before, now ->
+        if (now.name != null && now.name != before.name) RunLog.add("와이파이 연결 · ${now.name}")
+        else TraceLog.add("와이파이", if (now.up) "붙음 · 이름은 아직 모름" else "끊김 · ${before.name ?: "이름 모름"}")
+        val matches = { trigger: Trigger -> trigger is Trigger.Wifi && trigger.reachedBy(before, now) }
+        releaseWhere(matches)
+        fire(matches)
+        followWifi()
+    }
 
-        override fun onLost(network: Network) {
-            if (!wifiUp) return
-            wifiUp = false
-            releaseWhere { it is Trigger.Wifi && !it.connected }
-            fire { it is Trigger.Wifi && !it.connected }
+    /** 집·회사 와이파이에 붙으면 도착 감시를 쉬고, 떨어지면 켠다. 위치 구독은 한 스레드에서만 만진다 */
+    private fun followWifi() {
+        scope.launch(Dispatchers.Main) { arrivalMonitor.refresh() }
+    }
+
+    /** 지금 붙은 와이파이 이름. 편집 화면이 손으로 적지 않게 채워 준다 */
+    val wifiName: String? get() = wifi.state.name
+
+    /** 엔진이 꺼진 사이 와이파이가 바뀌었을 수 있다. 이미 풀린 상태면 지금 풀고, 놓친 버튼을 챙긴다 */
+    private fun settleWifi() {
+        releaseWhere { it is Trigger.Wifi && it.holds(wifi.state) == true }
+        catchUpDayButton()
+        followWifi()
+    }
+
+    /**
+     * 붙은 순간을 놓쳤거나 시간대보다 먼저 와 있었으면 지금 켠다.
+     *
+     * 하루 한 번뿐인 일이라 그 한 번을 놓치면 끝이다. 오늘 몫이 끝났거나 시간대 밖이면
+     * [launchMacro]가 아무것도 하지 않으므로 감시 알람마다 불러도 된다.
+     */
+    fun catchUpDayButton() {
+        MacroStore.macros.value.filter { it.enabled && it.dayButton() != null }.forEach { macro ->
+            companyWifi(macro)?.let { launchMacro(macro, force = false, trigger = it) }
+        }
+    }
+
+    /** 이 매크로가 정한 이름의 와이파이에 지금 붙어 있으면 그 트리거 */
+    private fun companyWifi(macro: Macro): Trigger.Wifi? = macro.allTriggers().filterIsInstance<Trigger.Wifi>()
+        .firstOrNull { it.connected && it.wantedNames().isNotEmpty() && it.holds(wifi.state) == true }
+
+    /** 지금 버튼을 켜면 안 되는 이유. 없으면 null */
+    private fun whyNotPress(action: Action.DayButton, macroId: Long): String? {
+        val macro = MacroStore.find(macroId)
+        return when {
+            macro == null || !macro.enabled -> "매크로가 꺼져 있음"
+            !action.isOpen(java.time.LocalDateTime.now()) -> "정한 시간대가 아님"
+            DayButtons.isDone(this, action.address) -> "오늘은 이미 끝남"
+            companyWifi(macro) == null -> "정한 와이파이에 붙어 있지 않음"
+            else -> null
         }
     }
 
@@ -195,22 +282,17 @@ class MacroService : NotificationListenerService() {
         PendingWaits.load(this)
         // 엔진은 화면 없이 혼자 뜰 수 있다. 켜 둔 진단을 여기서도 읽어야 한다
         Diagnostics.load(this)
+        traceStart()
         val filter = IntentFilter().apply {
             addAction(BluetoothDevice.ACTION_ACL_CONNECTED)
             addAction(BluetoothDevice.ACTION_ACL_DISCONNECTED)
         }
         ContextCompat.registerReceiver(this, bluetoothReceiver, filter, ContextCompat.RECEIVER_NOT_EXPORTED)
         connectivity = getSystemService(ConnectivityManager::class.java)?.also { cm ->
-            wifiUp = cm.getNetworkCapabilities(cm.activeNetwork)
-                ?.hasTransport(NetworkCapabilities.TRANSPORT_WIFI) == true
-            val request = NetworkRequest.Builder()
-                .addTransportType(NetworkCapabilities.TRANSPORT_WIFI)
-                .build()
-            cm.registerNetworkCallback(request, wifiCallback)
+            wifi.start(cm)
         }
         instance = this
-        // 엔진이 꺼진 사이 와이파이가 바뀌었을 수 있다. 이미 풀린 상태면 지금 푼다
-        releaseWhere { it is Trigger.Wifi && it.connected == wifiUp }
+        settleWifi()
         arrivalJob?.cancel()
         arrivalJob = scope.launch(Dispatchers.Main) {
             MacroStore.macros.collect { arrivalMonitor.refresh() }
@@ -231,13 +313,20 @@ class MacroService : NotificationListenerService() {
         val watching = buildString {
             append("엔진 시작 · 매크로 ").append(MacroStore.macros.value.size).append("개 · 블루투스 ")
             append(if (hasBluetoothPermission()) "감시 중" else "권한 없음(근처 기기)")
-            append(" · 와이파이 ").append(if (wifiUp) "붙어 있음" else "끊김")
+            append(" · 와이파이 ").append(if (wifi.state.up) "붙어 있음" else "끊김")
         }
         RunLog.add(watching)
 
         // 붙어 있는 기기를 물어 채우고, 주기 확인을 걸어 둔다
         recheckBluetooth()
         Alarms.scheduleWatch(this)
+
+        // 폰을 다시 켠 뒤라면 품은 지하철 위젯이 비어 있다. 켜지는 동안의 혼잡이 가라앉은 뒤 채운다
+        scope.launch {
+            delay(WIDGET_FILL_DELAY_MILLIS)
+            fillSubway()
+            watchSubway()
+        }
 
         // 알람을 놓친 사이 앱이 죽었을 수 있다. 시각이 지난 대기는 지금 이어서 한다
         val late = PendingWaits.overdue(this, System.currentTimeMillis())
@@ -258,14 +347,36 @@ class MacroService : NotificationListenerService() {
         checkUpdates()
     }
 
+    /** 엔진이 다시 뜬 이유를 짚을 수 있게, 지난번 앱이 왜 끝났는지도 함께 적는다 */
+    private fun traceStart() {
+        TraceLog.add("엔진", "연결됨 · 버전 ${BuildConfig.VERSION_NAME}")
+        if (Build.VERSION.SDK_INT < 30) return
+        runCatching {
+            getSystemService(android.app.ActivityManager::class.java)
+                .getHistoricalProcessExitReasons(packageName, 0, 3)
+                .forEach {
+                    val at = java.time.Instant.ofEpochMilli(it.timestamp).atZone(java.time.ZoneId.systemDefault())
+                    TraceLog.add("엔진", "지난 종료 ${at.toLocalDateTime().withNano(0)} · 이유 ${it.reason} · ${it.description ?: ""}")
+                }
+        }
+    }
+
+    /** USB로 연결한 PC에서 지금 상태와 최근 며칠 치 기록을 읽는 자리. 읽는 법은 [TraceLog]에 있다 */
+    override fun dump(fd: java.io.FileDescriptor?, writer: java.io.PrintWriter, args: Array<out String>?) {
+        writer.println("버전 ${BuildConfig.VERSION_NAME} · 와이파이 ${if (wifi.state.up) wifi.state.name ?: "이름 모름" else "없음"}")
+        writer.println(arrivalMonitor.status())
+        TraceLog.dump(writer, args?.firstNotNullOfOrNull { it.toIntOrNull() } ?: 2)
+    }
+
     override fun onListenerDisconnected() {
+        TraceLog.add("엔진", "끊김")
         appJob?.cancel()
         arrivalJob?.cancel()
         arrivalMonitor.stop()
         if (instance === this) instance = null
         EngineState.connected.value = false
         runCatching { unregisterReceiver(bluetoothReceiver) }
-        runCatching { connectivity?.unregisterNetworkCallback(wifiCallback) }
+        connectivity?.let(wifi::stop)
         super.onListenerDisconnected()
     }
 
@@ -281,7 +392,7 @@ class MacroService : NotificationListenerService() {
     override fun onNotificationPosted(sbn: StatusBarNotification) {
         val texts = sbn.allTexts()
         if (Diagnostics.peekNotifications.value) {
-            RunLog.add("알림 들어옴 · ${sbn.packageName} · " + texts.joinToString(" / ") { "\"$it\"" })
+            RunLog.add("알림 들어옴 · ${sbn.packageName} · " + texts.joinToString(" / ") { "\"$it\"" }, secret = true)
         }
         fire { trigger ->
             trigger is Trigger.Notification &&
@@ -369,7 +480,7 @@ class MacroService : NotificationListenerService() {
             hit == condition.connected
         }
 
-        is Condition.Wifi -> wifiUp == condition.connected
+        is Condition.Wifi -> wifi.state.up == condition.connected
 
         is Condition.TimeRange -> {
             val now = java.time.LocalTime.now().let { it.hour * 60 + it.minute }
@@ -489,6 +600,14 @@ class MacroService : NotificationListenerService() {
         trigger: Trigger? = null,
         exit: Boolean = false
     ): Job? {
+        // 오늘 몫이 끝났거나 시간대 밖이면 없던 일로 한다. 돌고 멈추면 목록의 「실행」이 지워진다
+        val button = macro.dayButton()
+        if (button != null && !force && !exit && fromIndex == 0 &&
+            (!button.isOpen(java.time.LocalDateTime.now()) || DayButtons.isDone(this, button.address))
+        ) {
+            TraceLog.add("버튼", "${macro.name} · 부르지 않음 · 정한 시간대가 아니거나 오늘은 이미 끝남")
+            return null
+        }
         // 풀릴 때 할 일이 있으면 걸린 상태를 적는다. 이미 걸려 있으면 같은 상태 안에 있는 것이라 다시 돌지 않는다
         if (!force && !exit && fromIndex == 0 && trigger?.release() != null && macro.exitActions.isNotEmpty()) {
             val open = OpenRuns.get(this, macro.id)
@@ -563,7 +682,8 @@ class MacroService : NotificationListenerService() {
                     // 실패는 화면 밖에서도 알려야 한다. 앱을 열 이유는 이미 이상함을 느낀 뒤에 생긴다
                     if (outcome == MacroHistory.Outcome.Failed) {
                         val why = RunLog.lines.value.firstOrNull {
-                            it.contains("브로드캐스트 보내지 못함") || it.contains("지하철 안내 실패")
+                            it.contains("브로드캐스트 보내지 못함") || it.contains("지하철 안내 실패") ||
+                                it.contains("오늘의 버튼 실패")
                         }
                             ?.substringAfter("·")?.trim()
                         Notify.failed(this@MacroService, macro, why)
@@ -599,15 +719,38 @@ class MacroService : NotificationListenerService() {
         var failed = false
         when (action) {
             is Action.SubwayWidget -> {
-                val service = SubwayService.instance
-                val problem = if (service == null) "접근성 설정에서 지하철 위젯 안내를 켜 주세요"
-                else service.startWidget(action)
-                if (problem != null) {
-                    RunLog.add("지하철 안내 실패 · $problem")
+                // 「지금 실행」은 화면을 보며 누른 것이라 잠금을 기다릴 일이 없다
+                val started = if (force) startSubwayGuide(this, action)
+                else startSubwayGuideWhenAble(this, action, MacroStore.find(macroId)?.name.orEmpty())
+                if (started.problem != null) {
+                    RunLog.add("지하철 안내 실패 · ${started.problem}")
                     return Done.Failed
                 }
-                RunLog.add("지하철 위젯 클릭 전달 · ${action.departure} → ${action.destination} · 실제 안내 시작은 네이버 지도에서 확인")
+                RunLog.add(
+                    "지하철 안내 · ${action.departure} → ${action.destination} · " +
+                        if (started.confirmed) "안내 중 확인" else "시작을 불렀지만 켜진 것은 확인 못 함 · 네이버 지도에서 확인"
+                )
             }
+            is Action.DayButton -> {
+                // 「지금 실행」은 조건을 모두 건너뛴다. 되돌릴 수 없는 버튼이라 그때는 연결만 확인한다
+                if (force) {
+                    RunLog.add("오늘의 버튼 · 누르지 않고 확인만 · " + DayButtons.check(this, action))
+                    return Done.Ok
+                }
+                when (val result = DayButtons.press(this, action) { whyNotPress(action, macroId) }) {
+                    is DayPress.Pressed -> RunLog.add("오늘의 버튼 · 켰음")
+                    is DayPress.AlreadyOn -> RunLog.add("오늘의 버튼 · 이미 켜져 있어 누르지 않음")
+                    is DayPress.Held -> {
+                        RunLog.add("오늘의 버튼 · 누르지 않음 · ${result.why}")
+                        return Done.Stop
+                    }
+                    is DayPress.Failed -> {
+                        RunLog.add("오늘의 버튼 실패 · ${result.why}")
+                        return Done.Failed
+                    }
+                }
+            }
+
             // ponytail: 긴 대기는 도즈 모드에서 늘어질 수 있다. 분 단위 정확도가 필요해지면 AlarmManager로 교체
             is Action.Delay -> if (!force) delay(action.seconds * 1000L)
 
@@ -644,7 +787,7 @@ class MacroService : NotificationListenerService() {
                         // 문구가 안 맞거나 지울 수 없는 알림이다. 실제 문구를 그대로 보여준다
                         val sample = fromApp.first()
                         val shown = sample.allTexts().joinToString(" / ") { "\"$it\"" }
-                        RunLog.add("지울 알림 없음 · 그 앱 알림은 $shown")
+                        RunLog.add("지울 알림 없음 · 그 앱 알림은 $shown", secret = true)
                     }
                 }
             }

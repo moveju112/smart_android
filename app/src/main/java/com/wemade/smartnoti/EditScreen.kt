@@ -865,6 +865,7 @@ private fun AddStepButton(exit: Boolean, hasRestore: Boolean, onAdd: (Action) ->
             add(Triple("대기", "다음 단계까지 시간을 둬요", Action.Delay()))
             add(Triple("알림 삭제", "조건에 맞는 알림을 지워요", Action.ClearNotification()))
             add(Triple("지하철 위젯 안내", "등록해 둔 네이버 지하철 위젯의 안내를 시작해요", Action.SubwayWidget()))
+            if (!exit) add(Triple("오늘의 버튼 켜기", "정한 와이파이에서 하루 한 번만 켜요", Action.DayButton()))
             add(Triple("이럴 때만 계속", "지금 상태가 조건과 다르면 여기서 멈춰요", Action.StopUnless()))
             add(Triple("인텐트 직접 보내기", "받는 앱과 신호를 직접 적어요", Action.Broadcast()))
         }
@@ -905,6 +906,7 @@ private fun ActionCard(
         is Action.Delay -> Icons.Outlined.Schedule
         is Action.ClearNotification -> Icons.Outlined.Delete
         is Action.SubwayWidget -> Icons.Outlined.Train
+        is Action.DayButton -> Icons.Outlined.TaskAlt
         is Action.Broadcast -> if (action.toggle() != null) Icons.Outlined.PowerSettingsNew else Icons.AutoMirrored.Outlined.Send
         is Action.StopUnless, is Action.StopIfBluetooth -> Icons.Outlined.FilterAlt
         is Action.Restore -> Icons.Outlined.Undo
@@ -950,6 +952,7 @@ private fun ActionCard(
 
 private fun Action.kindLabel(): String = when (this) {
     is Action.SubwayWidget -> "지하철 위젯 안내"
+    is Action.DayButton -> "오늘의 버튼 켜기"
     is Action.Delay -> "시간 두기"
     is Action.ClearNotification -> "알림 삭제"
     is Action.Broadcast -> toggle()?.first?.label ?: "인텐트 직접 보내기"
@@ -1014,9 +1017,7 @@ private fun TriggerEditor(trigger: Trigger, onChange: (Trigger) -> Unit) {
                 onChange(trigger.copy(connected = it))
             }
         }
-        is Trigger.Wifi -> StateSwitch("와이파이가 연결될 때", "와이파이가 끊길 때", trigger.connected) {
-            onChange(trigger.copy(connected = it))
-        }
+        is Trigger.Wifi -> WifiEditor(trigger) { onChange(it) }
     }
 }
 
@@ -1024,6 +1025,7 @@ private fun TriggerEditor(trigger: Trigger, onChange: (Trigger) -> Unit) {
 private fun ActionEditor(action: Action, onChange: (Action) -> Unit) {
     when (action) {
         is Action.SubwayWidget -> SubwayWidgetEditor(action) { onChange(it) }
+        is Action.DayButton -> DayButtonEditor(action) { onChange(it) }
         is Action.Delay -> {
             SecondsField(action.seconds) { onChange(action.copy(seconds = it)) }
         }
@@ -1441,11 +1443,9 @@ private fun PlaceEditor(place: Condition.Place, arrival: Boolean = false, onChan
     }
 }
 
-/** 기존 장소·시간 편집기를 재사용하되 도착은 밖에서 안으로 들어오는 사건으로 고정한다 */
+/** 요일과 시간대. 도착 조건과 오늘의 버튼이 같은 칸을 쓴다 */
 @Composable
-private fun ArrivalEditor(trigger: Trigger.Arrival, onChange: (Trigger.Arrival) -> Unit) {
-    val context = LocalContext.current
-    var result by rememberSaveable { mutableStateOf<String?>(null) }
+private fun ScheduleFields(days: Set<Int>, fromMinute: Int, toMinute: Int, onChange: (Set<Int>, Int, Int) -> Unit) {
     // 좁은 카드에서 일곱 칸을 한 줄에 나누면 칩 여백에 요일 글자가 가려진다.
     BoxWithConstraints(Modifier.fillMaxWidth()) {
         val columns = if (maxWidth >= 388.dp) 7 else 4
@@ -1454,9 +1454,8 @@ private fun ArrivalEditor(trigger: Trigger.Arrival, onChange: (Trigger.Arrival) 
                 Row(horizontalArrangement = Arrangement.spacedBy(4.dp)) {
                     labels.forEachIndexed { index, label ->
                         val day = row * columns + index + 1
-                        ChoiceChip(label, day in trigger.days, Modifier.weight(1f)) {
-                            val days = if (day in trigger.days) trigger.days - day else trigger.days + day
-                            onChange(trigger.copy(days = days))
+                        ChoiceChip(label, day in days, Modifier.weight(1f)) {
+                            onChange(if (day in days) days - day else days + day, fromMinute, toMinute)
                         }
                     }
                     repeat(columns - labels.size) { Spacer(Modifier.weight(1f)) }
@@ -1465,11 +1464,89 @@ private fun ArrivalEditor(trigger: Trigger.Arrival, onChange: (Trigger.Arrival) 
         }
     }
     Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-        ClockField("시작", trigger.fromMinute, Modifier.weight(1f)) { onChange(trigger.copy(fromMinute = it)) }
-        ClockField("종료", trigger.toMinute, Modifier.weight(1f)) { onChange(trigger.copy(toMinute = it)) }
+        ClockField("시작", fromMinute, Modifier.weight(1f)) { onChange(days, it, toMinute) }
+        ClockField("종료", toMinute, Modifier.weight(1f)) { onChange(days, fromMinute, it) }
+    }
+}
+
+/** 어느 와이파이인지. 이름을 비우면 예전처럼 모든 와이파이에 걸린다 */
+@Composable
+private fun WifiEditor(trigger: Trigger.Wifi, onChange: (Trigger.Wifi) -> Unit) {
+    StateSwitch("와이파이가 연결될 때", "와이파이가 끊길 때", trigger.connected) {
+        onChange(trigger.copy(connected = it))
+    }
+    WifiNamesField(
+        trigger.names, "와이파이 이름",
+        "비우면 모든 와이파이 · 여러 개면 한 줄에 하나씩 · 위치 권한이 항상 허용이어야 이름을 볼 수 있어요"
+    ) { onChange(trigger.copy(names = it)) }
+}
+
+/** 와이파이 이름을 한 줄에 하나씩 적는 칸. 지금 붙은 것은 눌러서 넣는다 */
+@Composable
+private fun WifiNamesField(names: List<String>, label: String, hint: String, onChange: (List<String>) -> Unit) {
+    OutlinedTextField(
+        value = names.joinToString("\n"),
+        onValueChange = { onChange(if (it.isEmpty()) emptyList() else it.split('\n')) },
+        label = { Text(label) },
+        supportingText = { Text(hint) },
+        modifier = Modifier.fillMaxWidth()
+    )
+    val here = MacroService.instance?.wifiName
+    if (here != null && here !in names) TextButton(onClick = {
+        onChange(names.withoutBlanks() + here)
+    }) { Text("지금 붙은 와이파이 넣기 · $here") }
+}
+
+/** 오늘의 버튼. 여기에서는 연결만 확인하고 절대 켜지 않는다 */
+@Composable
+private fun DayButtonEditor(action: Action.DayButton, onChange: (Action.DayButton) -> Unit) {
+    val context = LocalContext.current
+    val scope = rememberCoroutineScope()
+    var checking by remember { mutableStateOf(false) }
+    var result by rememberSaveable { mutableStateOf<String?>(null) }
+    val number by produceState("") {
+        value = withContext(Dispatchers.IO) { runCatching { DayButtons.registration(context) }.getOrDefault("") }
+    }
+    Text("정한 와이파이에 붙어 있는 동안 이 시간대에 하루 한 번만 켜요. 이미 켜져 있으면 누르지 않고, " +
+        "켜져 있는지 확인하지 못해도 누르지 않아요. 켜면 그날은 되돌릴 수 없어서 「지금 실행」으로는 켜지 않아요.",
+        style = MaterialTheme.typography.bodySmall)
+    ScheduleFields(action.days, action.fromMinute, action.toMinute) { days, from, to ->
+        onChange(action.copy(days = days, fromMinute = from, toMinute = to))
+    }
+    OutlinedTextField(action.address, { onChange(action.copy(address = it.trim())) },
+        label = { Text("버튼 사이트 주소") }, supportingText = { Text("https://로 시작하는 주소") },
+        singleLine = true, keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Uri),
+        modifier = Modifier.fillMaxWidth())
+    Text("이 폰의 등록 번호 · 서버에 한 번 등록해야 켤 수 있어요", style = MaterialTheme.typography.bodySmall)
+    Text(number, style = MonoSmall)
+    TextButton(enabled = number.isNotEmpty(), onClick = {
+        context.getSystemService(android.content.ClipboardManager::class.java)
+            ?.setPrimaryClip(android.content.ClipData.newPlainText("등록 번호", number))
+    }) { Text("등록 번호 복사") }
+    OutlinedButton(enabled = !checking && dayButtonUrl(action.address) != null, onClick = {
+        checking = true
+        scope.launch {
+            try { result = DayButtons.check(context, action) } finally { checking = false }
+        }
+    }) { Text(if (checking) "확인하는 중…" else "연결 확인 · 누르지 않음") }
+    result?.let { Text(it, style = MaterialTheme.typography.bodySmall) }
+}
+
+/** 기존 장소·시간 편집기를 재사용하되 도착은 밖에서 안으로 들어오는 사건으로 고정한다 */
+@Composable
+private fun ArrivalEditor(trigger: Trigger.Arrival, onChange: (Trigger.Arrival) -> Unit) {
+    val context = LocalContext.current
+    var result by rememberSaveable { mutableStateOf<String?>(null) }
+    ScheduleFields(trigger.days, trigger.fromMinute, trigger.toMinute) { days, from, to ->
+        onChange(trigger.copy(days = days, fromMinute = from, toMinute = to))
     }
     PlaceEditor(trigger.place, arrival = true) { onChange(trigger.copy(place = it.copy(inside = true))) }
-    Text("처음 위치는 기준점입니다. 장소 밖에서 안으로 들어올 때 한 번 실행하며, 절전 중 감지가 늦을 수 있습니다.",
+    WifiNamesField(
+        trigger.restWifi, "쉬어 갈 와이파이",
+        "집·회사처럼 나서기 전에 붙어 있는 와이파이 · 붙어 있는 동안은 위치를 확인하지 않아요 · 한 줄에 하나씩"
+    ) { onChange(trigger.copy(restWifi = it)) }
+    Text("처음 위치는 기준점입니다. 장소 밖에서 안으로 들어올 때 시간대마다 한 번 실행하며, 절전 중 감지가 늦을 수 있습니다. " +
+        "배터리를 아끼려고 위치는 시작 10분 전부터 도착할 때까지만 확인하고, GPS는 장소에 가까워졌을 때만 켭니다.",
         style = MaterialTheme.typography.bodySmall)
     TextButton(onClick = {
         context.startActivity(Intent(android.provider.Settings.ACTION_APPLICATION_DETAILS_SETTINGS,
@@ -1483,31 +1560,55 @@ private fun ArrivalEditor(trigger: Trigger.Arrival, onChange: (Trigger.Arrival) 
     result?.let { Text(it, style = MaterialTheme.typography.bodySmall) }
 }
 
-/** 일반 길찾기 대신 기존 지하철 위젯의 방향을 지정하고 실제 클릭을 시험한다 */
+/** 앱에 등록한 지하철 위젯에서 방향을 고르고 실제로 안내가 켜지는지 시험한다 */
 @Composable
 private fun SubwayWidgetEditor(action: Action.SubwayWidget, onChange: (Action.SubwayWidget) -> Unit) {
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
     var running by remember { mutableStateOf(false) }
     var result by rememberSaveable { mutableStateOf<String?>(null) }
-    Text("네이버 지도에서 지하철 경로 위젯을 기본 홈 페이지에 두세요. 버스·자동차 경로는 등록하지 마세요.",
+    // 등록하거나 지운 뒤에 목록을 다시 읽게 하는 번호
+    var reload by remember { mutableStateOf(0) }
+    val setup = rememberLauncherForActivityResult(ActivityResultContracts.StartActivityForResult()) { reload++ }
+    val routes by produceState(emptyList<SubwayRoute>(), reload) { value = SubwayWidgets.routes(context) }
+    Text("네이버 지하철 위젯을 이 앱에 등록하면 홈 화면을 열거나 누르지 않고 안내를 시작해요. 지하철 경로만 등록하세요.",
         style = MaterialTheme.typography.bodySmall)
+    routes.forEach { item ->
+        Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.fillMaxWidth()) {
+            val route = item.route
+            FilterChip(
+                selected = route != null && route.first == action.departure && route.second == action.destination,
+                enabled = route != null,
+                onClick = { route?.let { onChange(action.copy(departure = it.first, destination = it.second)) } },
+                label = { Text(route?.let { "${it.first} → ${it.second}" } ?: "경로를 읽지 못한 위젯") },
+                modifier = Modifier.weight(1f, fill = false)
+            )
+            TextButton(onClick = {
+                SubwayWidgets.remove(context, item.widgetId)
+                reload++
+            }) { Text("등록 지우기") }
+        }
+    }
+    OutlinedButton(onClick = { setup.launch(Intent(context, SubwayWidgetSetupActivity::class.java)) }) {
+        Text("네이버 지하철 위젯 등록")
+    }
     OutlinedTextField(action.departure, { onChange(action.copy(departure = it)) },
         label = { Text("위젯 출발역 표시") }, supportingText = { Text("잘린 이름은 보이는 앞부분만 입력 · 예: 광교중") },
         singleLine = true, modifier = Modifier.fillMaxWidth())
     OutlinedTextField(action.destination, { onChange(action.copy(destination = it)) },
         label = { Text("위젯 도착역 표시") }, singleLine = true, modifier = Modifier.fillMaxWidth())
-    TextButton(onClick = {
+    // 등록한 위젯이 있으면 접근성 클릭은 쓰이지 않는다
+    if (routes.isEmpty()) TextButton(onClick = {
         context.startActivity(Intent(android.provider.Settings.ACTION_ACCESSIBILITY_SETTINGS))
-    }) { Text("접근성 권한 설정") }
+    }) { Text("등록하지 않고 홈 화면 위젯을 쓰려면 접근성 권한 설정") }
     OutlinedButton(enabled = !running && action.departure.isNotBlank() && action.destination.isNotBlank(),
         onClick = {
             running = true
             scope.launch {
                 try {
-                    val service = SubwayService.instance
-                    result = if (service == null) "접근성 설정에서 지하철 위젯 안내를 켜 주세요"
-                    else service.startWidget(action) ?: "클릭 전달 완료 · 네이버 지도에서 지하철 안내 시작을 확인해 주세요"
+                    val started = startSubwayGuide(context, action)
+                    result = started.problem
+                        ?: if (started.confirmed) "지하철 안내가 켜졌어요" else "시작을 불렀어요 · 네이버 지도에서 안내가 켜졌는지 확인해 주세요"
                     RunLog.add("지하철 테스트 · $result")
                     android.widget.Toast.makeText(context, result, android.widget.Toast.LENGTH_LONG).show()
                 } finally { running = false }

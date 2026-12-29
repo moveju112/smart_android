@@ -17,6 +17,7 @@ object Alarms {
     const val ACTION_RESUME = "com.wemade.smartnoti.RESUME_WAIT"
     const val ACTION_WATCH = "com.wemade.smartnoti.WATCH_BLUETOOTH"
     const val EXTRA_MACRO_ID = "macroId"
+    const val EXTRA_DUE = "due"
 
     /** 이 길이를 넘는 대기는 알람에 넘긴다. 5분·30분처럼 앱이 살아 있으리라 믿기 어려운 길이다 */
     const val HANDOFF_SECONDS = 120
@@ -62,11 +63,29 @@ object Alarms {
         return pending(context, macroId.toInt(), intent)
     }
 
-    /** 다음 블루투스 확인을 걸어 둔다. 한 번 쓰고 사라지는 알람이라 확인할 때마다 다시 건다 */
+    /**
+     * 다음 확인을 걸어 둔다. 한 번 쓰고 사라지는 알람이라 확인할 때마다 다시 건다.
+     *
+     * 그사이에 도착 감시를 켜거나 끌 시각이 있으면 거기에 맞춰 먼저 깨운다. 늦게 켜면 도착을 놓치고
+     * 늦게 끄면 GPS가 헛돈다.
+     */
     fun scheduleWatch(context: Context) {
         val intent = Intent(context, AlarmReceiver::class.java).setAction(ACTION_WATCH)
-        val at = System.currentTimeMillis() + WATCH_MINUTES * 60_000L
-        set(context, at, pending(context, WATCH_CODE, intent))
+        val arrivals = MacroStore.macros.value.filter { it.enabled }
+            .flatMap { it.allTriggers() }.filterIsInstance<Trigger.Arrival>()
+        val change = nextArrivalChange(arrivals, java.time.LocalDateTime.now(), WATCH_MINUTES)
+            ?.atZone(java.time.ZoneId.systemDefault())?.toInstant()?.toEpochMilli()
+        val usual = System.currentTimeMillis() + WATCH_MINUTES * 60_000L
+        val at = minOf(usual, change ?: usual)
+        val pi = pending(context, WATCH_CODE, intent.putExtra(EXTRA_DUE, at))
+        if (at == usual || !setExact(context, at, pi)) set(context, at, pi)
+    }
+
+    /** 배터리 최적화에서 뺀 앱은 따로 허락받지 않아도 정확한 알람을 쓸 수 있다. 안 되면 false */
+    private fun setExact(context: Context, at: Long, pi: PendingIntent): Boolean {
+        val manager = context.getSystemService(AlarmManager::class.java) ?: return false
+        if (android.os.Build.VERSION.SDK_INT >= 31 && !manager.canScheduleExactAlarms()) return false
+        return runCatching { manager.setExactAndAllowWhileIdle(AlarmManager.RTC_WAKEUP, at, pi) }.isSuccess
     }
 
     /**
@@ -94,7 +113,7 @@ class AlarmReceiver : BroadcastReceiver() {
         RunLog.attach(context)
         when (intent.action) {
             Alarms.ACTION_RESUME -> resume(context, intent)
-            Alarms.ACTION_WATCH -> watch(context)
+            Alarms.ACTION_WATCH -> watch(context, intent.getLongExtra(Alarms.EXTRA_DUE, 0L))
         }
     }
 
@@ -120,9 +139,15 @@ class AlarmReceiver : BroadcastReceiver() {
     }
 
     // 2. 블루투스 상태를 다시 본다 — 연결/해제 알림을 놓쳤을 때를 위한 그물이다
-    private fun watch(context: Context) {
+    private fun watch(context: Context, due: Long) {
+        val late = if (due > 0) "${(System.currentTimeMillis() - due) / 1000}초 늦게 옴" else "예정 시각 모름"
+        TraceLog.add("알람", late + if (MacroService.instance == null) " · 엔진이 꺼져 있음" else "")
+        if (MacroService.instance == null) MacroStore.load(context)
         MacroService.instance?.recheckBluetooth()
         MacroService.instance?.refreshArrival()
+        MacroService.instance?.prepareSubway()
+        MacroService.instance?.watchSubway()
+        MacroService.instance?.catchUpDayButton()
         MacroService.instance?.checkUpdates()
         Alarms.scheduleWatch(context)
     }

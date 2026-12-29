@@ -21,6 +21,8 @@ import android.content.Intent
 object Notify {
 
     private const val CHANNEL = "macro_failed"
+    private const val UNLOCK_CHANNEL = "subway_unlock"
+    private const val UNLOCK_ID = 7001
     private const val GROUP = "com.wemade.smartnoti.FAILED"
 
     /** 매크로 하나가 실패했다고 알린다. 같은 매크로는 같은 자리를 덮어쓴다 */
@@ -56,6 +58,43 @@ object Notify {
     fun clearFailed(context: Context, macro: Macro) {
         val manager = context.getSystemService(NotificationManager::class.java) ?: return
         runCatching { manager.cancel(macro.id.toInt()) }
+    }
+
+    /**
+     * 잠금을 풀어야 안내가 켜진다고 알린다.
+     *
+     * 이것만은 소리를 낸다. 지금 폰을 봐야만 뜻이 있고, 열차를 탄 뒤에 보면 늦다.
+     */
+    fun unlockToGuide(context: Context, name: String, timeoutMillis: Long) {
+        val manager = context.getSystemService(NotificationManager::class.java) ?: return
+        if (manager.getNotificationChannel(UNLOCK_CHANNEL) == null) {
+            manager.createNotificationChannel(
+                NotificationChannel(UNLOCK_CHANNEL, "지하철 안내 · 잠금 풀기", NotificationManager.IMPORTANCE_HIGH).apply {
+                    description = "역에 도착했지만 폰이 잠겨 있어 안내를 켜지 못할 때 알립니다"
+                    enableVibration(true)
+                }
+            )
+        }
+        val open = PendingIntent.getActivity(
+            context, UNLOCK_ID, Intent(context, MainActivity::class.java).setAction(Intent.ACTION_MAIN),
+            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
+        )
+        val notification = Notification.Builder(context, UNLOCK_CHANNEL)
+            .setSmallIcon(R.drawable.ic_stat_failed)
+            .setContentTitle("역에 도착했어요 · 잠금을 풀어 주세요")
+            .setContentText("잠금을 풀면 안내가 바로 켜져요 · $name")
+            .setVisibility(Notification.VISIBILITY_PUBLIC)
+            .setCategory(Notification.CATEGORY_REMINDER)
+            .setContentIntent(open)
+            .setAutoCancel(true)
+            .setTimeoutAfter(timeoutMillis)
+            .build()
+        runCatching { manager.notify(UNLOCK_ID, notification) }
+    }
+
+    fun clearUnlockToGuide(context: Context) {
+        val manager = context.getSystemService(NotificationManager::class.java) ?: return
+        runCatching { manager.cancel(UNLOCK_ID) }
     }
 
     private fun ensureChannel(manager: NotificationManager) {
