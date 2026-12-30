@@ -8,8 +8,25 @@ import android.view.accessibility.AccessibilityEvent
 import android.view.accessibility.AccessibilityNodeInfo
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
+
+// 안내 시작을 부른 뒤 네이버의 물음이 화면에 오르기를 기다리는 한도와 다시 보는 간격
+private const val STALE_ASK_WAIT_MILLIS = 4_000L
+private const val STALE_ASK_POLL_MILLIS = 300L
+
+private const val STALE_KEEP_LABEL = "괜찮아요"
+
+/**
+ * 네이버가 안내 대신 띄운 「출발시간이 1시간 이상 차이」 물음인가.
+ * 네이버의 다른 창에 있는 같은 버튼을 누르지 않게 제목과 두 버튼이 모두 있을 때만 맞다고 본다.
+ */
+internal fun isStaleRouteAsk(texts: List<String>): Boolean {
+    val plain = texts.map { it.replace(" ", "") }
+    return plain.any { it.startsWith("경로를다시찾아주세요") } &&
+        plain.any { it == STALE_KEEP_LABEL } && plain.any { it == "경로재탐색" }
+}
 
 /** 출발·도착 순서까지 맞춰 반대 방향 위젯을 누르지 않는다 */
 internal fun matchesSubwayRoute(texts: List<String>, departure: String, destination: String): Boolean {
@@ -110,6 +127,47 @@ class SubwayService : AccessibilityService() {
         target = null
         val accepted = clickable.performAction(AccessibilityNodeInfo.ACTION_CLICK)
         result.complete(if (accepted) null else "위젯이 안내 버튼 클릭을 거부했습니다")
+    }
+
+    /**
+     * 네이버가 안내 대신 띄운 출발 시각 물음에 「괜찮아요」로 답한다.
+     *
+     * 위젯에 고정한 경로의 열차 시각이 한 시간 넘게 낡으면, 안내 시작을 불러도 네이버는 경로를 다시 찾을지
+     * 묻기만 한다. 「괜찮아요」를 눌러야 그 경로로 안내가 켜진다 (네이버 지도 6.14.2.3에서 확인).
+     *
+     * @return 눌렀으면 true. 물음이 뜨지 않았거나 잠겨 있어 볼 수 없으면 false
+     */
+    suspend fun answerStaleRoute(): Boolean = withContext(Dispatchers.Main) {
+        if (getSystemService(KeyguardManager::class.java).isKeyguardLocked) return@withContext false
+        var shown = false
+        val pressed = withTimeoutOrNull(STALE_ASK_WAIT_MILLIS) {
+            var button: AccessibilityNodeInfo? = null
+            while (button == null) {
+                val ask = staleRouteAsk()
+                if (ask != null) shown = true
+                button = ask?.let { keepButton(it) }
+                if (button == null) delay(STALE_ASK_POLL_MILLIS)
+            }
+            button.performAction(AccessibilityNodeInfo.ACTION_CLICK)
+        }
+        if (pressed == null && shown) TraceLog.add("지하철", "출발 시각 물음은 떴지만 괜찮아요를 누를 수 없음")
+        pressed == true
+    }
+
+    /** 지금 앞에 있는 창이 네이버의 출발 시각 물음이면 그 안의 것들을 준다 */
+    private fun staleRouteAsk(): List<AccessibilityNodeInfo>? {
+        val root = rootInActiveWindow ?: return null
+        if (root.packageName?.toString() != NAVER_MAP) return null
+        val all = nodes(root)
+        val texts = all.flatMap { listOfNotNull(it.text?.toString(), it.contentDescription?.toString()) }
+        return all.takeIf { isStaleRouteAsk(texts) }
+    }
+
+    // 글자 자신이나 바로 위 컨테이너만 허용한다. 창 전체를 누르는 우회는 하지 않는다.
+    private fun keepButton(ask: List<AccessibilityNodeInfo>): AccessibilityNodeInfo? {
+        val label = ask.firstOrNull { it.text?.toString()?.replace(" ", "") == STALE_KEEP_LABEL } ?: return null
+        val clickable = if (label.isClickable) label else label.parent?.takeIf { it.isClickable }
+        return clickable?.takeIf { it.isEnabled }
     }
 
     /** 순서를 보존한 트리 순회로 출발역과 도착역을 구별한다 */

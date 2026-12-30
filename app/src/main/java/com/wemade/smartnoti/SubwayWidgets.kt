@@ -14,6 +14,7 @@ import android.view.ViewGroup
 import android.widget.RemoteViews
 import android.widget.TextView
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.sync.Mutex
@@ -46,6 +47,10 @@ private const val REFRESH_WAIT_MS = 15_000L
 private const val START_WAIT_MS = 10_000L
 private const val BUTTON_TRIES = 3
 private const val AWAKE_LIMIT_MS = 150_000L
+
+// 물음에 답한 뒤 네이버가 안내 알림을 띄우기까지 기다리는 한도와 다시 보는 간격
+private const val GUIDE_WAIT_MS = 10_000L
+private const val GUIDE_POLL_MS = 500L
 
 // 폰이 막 켜졌을 때는 메모리가 모자라 네이버가 뜨자마자 정리된다. 그 고비를 넘기고 채운다
 internal const val WIDGET_FILL_DELAY_MILLIS = 60_000L
@@ -391,8 +396,32 @@ private class RouteView(context: Context) : AppWidgetHostView(context) {
 
 /** 품은 위젯이 있으면 직접 부르고, 하나도 없을 때만 예전처럼 홈 화면의 위젯을 누른다 */
 suspend fun startSubwayGuide(context: Context, action: Action.SubwayWidget): SubwayStart {
-    if (SubwayWidgets.hasAny(context)) return SubwayWidgets.start(context, action)
+    if (SubwayWidgets.hasAny(context)) {
+        val started = SubwayWidgets.start(context, action)
+        // 시작을 불렀는데 켜지지 않았으면 네이버가 물음을 띄우고 멈춰 있을 수 있다
+        return if (started.problem == null && !started.confirmed) answerStaleRoute() ?: started else started
+    }
     val service = SubwayService.instance
         ?: return SubwayStart("앱에 네이버 지하철 위젯을 등록하거나 접근성 설정에서 지하철 위젯 안내를 켜 주세요")
     return SubwayStart(service.startWidget(action))
+}
+
+/**
+ * 네이버가 안내 대신 띄운 출발 시각 물음에 답하고 안내가 켜지는지 본다.
+ *
+ * 위젯은 새로고침해도 고정한 경로의 열차 시각을 옛것으로 둘 때가 있다. 아침에 부르면 전날 오후 시각이
+ * 남아 있어, 시작을 불러도 물음만 뜨고 안내는 켜지지 않았다.
+ *
+ * @return 답했으면 안내가 켜졌는지까지. 물음이 없었거나 접근성이 꺼져 있어 볼 수 없었으면 null
+ */
+internal suspend fun answerStaleRoute(): SubwayStart? {
+    val service = SubwayService.instance ?: return null
+    if (!service.answerStaleRoute()) return null
+    val guiding = withTimeoutOrNull(GUIDE_WAIT_MS) {
+        while (!isNaverGuiding()) delay(GUIDE_POLL_MS)
+        true
+    } ?: false
+    TraceLog.add("지하철", "출발 시각 물음에 괜찮아요로 답함 · ${if (guiding) "안내 중" else "안내 꺼져 있음"}")
+    // 켜진 것을 못 봤어도 다시 부르지 않는다. 늦게 켜진 안내를 도로 끄게 된다
+    return SubwayStart(null, confirmed = guiding)
 }

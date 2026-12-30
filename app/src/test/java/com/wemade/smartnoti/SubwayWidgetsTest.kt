@@ -70,6 +70,33 @@ class SubwayWidgetsTest {
         assertTrue(!shouldRetryAfterUnlock(guiding = false, waitedMillis = UNLOCK_WAIT_MILLIS + 1))
     }
 
+    /** 풀리지 않는다고 끝없이 기다리면 이 실행이 걸려 다음 날 같은 매크로가 돌지 못한다 */
+    @Test
+    fun `잠금은 풀릴 때까지만 기다리고 한도를 넘기면 잠긴 채로도 그만 기다린다`() {
+        assertTrue(shouldAwaitUnlock(locked = true, waitedMillis = 190_000))
+        assertTrue(!shouldAwaitUnlock(locked = false, waitedMillis = 190_000))
+        assertTrue(!shouldAwaitUnlock(locked = true, waitedMillis = UNLOCK_WAIT_MILLIS + 1))
+    }
+
+    /** 문구는 네이버 지도 6.14.2.3이 2026-12-30 아침에 실제로 띄운 창 그대로다 */
+    @Test
+    fun `출발 시각이 낡았다는 네이버의 물음을 알아본다`() {
+        val ask = listOf(
+            "경로를 다시 찾아주세요.",
+            "출발시간이 1시간 이상 차이가 납니다. 지금 출발 기준으로 경로를 다시 찾아볼까요?",
+            "괜찮아요", "경로 재탐색"
+        )
+        assertTrue(isStaleRouteAsk(ask))
+    }
+
+    @Test
+    fun `제목이나 버튼이 하나라도 다르면 네이버의 다른 창으로 보고 누르지 않는다`() {
+        assertTrue(!isStaleRouteAsk(listOf("위치 정보를 켤까요?", "괜찮아요", "경로 재탐색")))
+        assertTrue(!isStaleRouteAsk(listOf("경로를 다시 찾아주세요.", "괜찮아요")))
+        assertTrue(!isStaleRouteAsk(listOf("경로를 다시 찾아주세요.", "취소", "경로 재탐색")))
+        assertTrue(!isStaleRouteAsk(route + footer))
+    }
+
     @Test
     fun `읽은 경로를 그대로 고르면 같은 방향의 위젯만 맞는다`() {
         val (departure, destination) = subwayRouteOf(route)!!
