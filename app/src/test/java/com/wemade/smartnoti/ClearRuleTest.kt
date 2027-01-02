@@ -309,7 +309,7 @@ class BroadcastPresetTest {
     fun `비밀값은 요약에도 내보내지 않는다`() {
         val adGuard = Action.Broadcast()
             .withPreset(broadcastPresets.first { it.label == "AdGuard 보호 끄기" })
-            .copy(extraValue = "q3yXS")
+            .copy(extraValue = "test-password")
         assertEquals("AdGuard 보호 끄기", adGuard.summary())
     }
 
@@ -396,14 +396,14 @@ class PartsTest {
 
     @Test
     fun `이어 붙이면 예전 요약과 같다`() {
-        val trigger = Trigger.Bluetooth("0C:29:8F:73:C7:F5", "Tesla Model Y Why", connected = false)
+        val trigger = Trigger.Bluetooth("AA:BB:CC:DD:EE:FF", "Tesla Model Y Why", connected = false)
         assertEquals("Tesla Model Y Why 블루투스 해제", trigger.summary())
         assertEquals("Tesla Model Y Why 블루투스 해제", trigger.parts().flat())
     }
 
     @Test
     fun `기기 이름만 값이다`() {
-        val trigger = Trigger.Bluetooth("0C:29:8F:73:C7:F5", "Tesla Model Y Why", connected = false)
+        val trigger = Trigger.Bluetooth("AA:BB:CC:DD:EE:FF", "Tesla Model Y Why", connected = false)
         assertEquals(listOf("Tesla Model Y Why"), values(trigger.parts()))
     }
 
